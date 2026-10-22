@@ -86,12 +86,72 @@ class ParkourEnvCfg:
     """Shift both speed bounds by this amount at maximum terrain difficulty."""
     zero_command_prob: float = 0.0
     """Fraction of episodes whose waypoint speeds are all zero (stand-and-balance practice)."""
+    skill_speed_factor: dict[str, float] = field(default_factory=dict)
+    """Per-skill speed commands (parkour courses): each waypoint asks for ``pace`` times its
+    module's factor (``default_speed_factor`` on the start and finish pads), within
+    ``speed_jitter``. Replaces ``command_speed_range``'s sampling and the modules' speed boosts
+    (``command_speed_range`` still turns the speed command on). Empty keeps those."""
+    skill_speed_cap: dict[str, float | tuple[float, float]] = field(default_factory=dict)
+    """m/s a skill's commands never exceed, whatever the pace: obstacles to take slowly stay
+    slow as the pace rises, and only the open, fast modules keep growing with it. A (level 0,
+    level 1) pair rises with the skill's level instead."""
+    default_speed_factor: float = 0.6
+    speed_jitter: float = 0.15
+    pace: float = 2.0
+    """Starting pace, m/s: what a factor-1 module (a run) asks for."""
+    pace_range: tuple[float, float] = (1.0, 5.0)
+    skill_speed_curriculum: bool = False
+    """Per-skill training: each skill with a speed factor or cap gets its own speed level, its
+    commanded speed in place of the pace's, starting at what it asked for (the pace times its
+    factor, at most its cap) and moved by its module attempts like its level: up
+    ``skill_speed_step`` once ``skill_promote_rate`` of a window passed *at speed* (passed,
+    covering at least ``skill_speed_covered`` of the commanded speed on the module), down one
+    below ``skill_demote_rate``, between ``skill_speed_floor`` and the cap plus
+    ``skill_speed_headroom`` (no ceiling for a skill without a cap, such as a run). The pace
+    then still sets the start and finish pads. A skill then speeds up only while it keeps passing at speed.
+    Saved with the levels as ``"speed:<skill>"``."""
+    skill_speed_gap: float = 1.0
+    """An attempt is at speed only if the robot also averaged within this many m/s of the
+    command over the module: the binding rule for fast commands (above 4 m/s), where 75% would
+    let a 7 m/s command run 1.75 m/s ahead of the robot."""
+    skill_speed_headroom: float = 1.5
+    skill_speed_step: float = 0.25
+    skill_speed_covered: float = 0.75
+    skill_speed_floor: float = 0.5
+    pace_step: float = 0.1
+    pace_window: int = 20
+    pace_promote: float = 0.8
+    pace_demote: float = 0.6
+    """With the terrain curriculum on, each worker raises its pace a step once a window of
+    ``pace_window`` episodes covered at least ``pace_promote`` of the commanded speed, and lowers
+    it under ``pace_demote``. Covered speed is command-weighted: each step's speed toward its
+    waypoint, capped at the command, over the commands' sum, so a slow module walked fast does
+    not hide a run walked slowly."""
+    speed_accel: float | None = None
+    speed_decel: float | None = None
+    """m/s² of the speed profile at waypoint boundaries; None keeps each waypoint's command
+    constant up to it. A faster stretch's command rises from the speed it was entered at, as
+    sqrt(entry² + 2 * accel * distance along it), and a stretch before a slower one starts
+    falling early enough to reach that speed by the waypoint switch (``waypoint_radius`` short of
+    the boundary), as sqrt(next² + 2 * decel * distance left): slow into the next module. Before
+    a faster module, a module's last ``TerrainSpec.waypoint_exit_flat`` metres (its flat run-out,
+    less ``speed_up_recovery``) already speed up towards it: fast out of the module."""
+    speed_up_recovery: float = 0.6
+    """Metres of a module's flat run-out kept at its own speed, past its last hazard, before
+    the robot speeds up for a faster module ahead."""
     control_mode: str = "position"
     """``position``: actions are joint-position targets around the robot's standing pose,
     tracked by a per-substep PD loop and clipped to the motor torque limits.
     ``torque``: actions map directly to the actuator control range (legacy)."""
     position_action_scale: float = 1.0
     """Radians of joint-target offset per unit action in ``position`` mode."""
+    joint_action_scale: dict[str, float] = field(default_factory=dict)
+    """Multiplies ``position_action_scale`` for the actuators whose names end in a key (``hip_y``
+    matches both hips), widening the targets those joints can reach; the joints' own limits
+    still clip them."""
+    pace_skills: tuple[str, ...] = ()
+    """The skills whose modules judge the pace (their steps alone count toward the covered
+    share); empty counts every step with a command."""
     nominal_base_height: float = 1.25
     debug_scan_markers: bool = False
     water_physics: bool = True

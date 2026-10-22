@@ -197,9 +197,11 @@ HUMANOID = RobotSpec(
     # 1.5x from procedural_0.0.7, then 2x, then 3x. procedural_0.0.6 had an arm at its limit on
     # 96% of steps, swinging them at full force, and on full d = 0.6 courses scored 58% at 1x,
     # 46% at 1.5x, 27% at 2x and 29% at 3x: stronger arms make the same swings overshoot.
+    # 2x from procedural_0.0.12: 0.0.11, played at its levels and pace 5, finished 14/24 courses
+    # at 1.5x arms and 16/24 at 2x (with the 1.3 / 1.4 leg range).
     torque_ceiling_scale={
         "hip_x": 2.0, "hip_z": 2.0, "hip_y": 2.0, "knee": 2.0,
-        "shoulder1": 1.5, "shoulder2": 1.5, "elbow": 1.5,
+        "shoulder1": 2.0, "shoulder2": 2.0, "elbow": 2.0,
     },
     # Flexed hips/knees chosen so the whole-body CoM sits over the feet (the model has no
     # ankles, so balance must come from the hips); also keeps qpos inside the knee range.

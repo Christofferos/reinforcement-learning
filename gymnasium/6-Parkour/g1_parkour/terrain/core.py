@@ -45,12 +45,18 @@ class Box:
     rgba: tuple[float, float, float, float] | None = None
     friction: tuple[float, float, float] = (1.0, 0.1, 0.1)
     contype: int = 1
+    conaffinity: int = 1
+    """0 with ``contype`` 0: a shape for the rays alone, which nothing collides with."""
     ceiling: bool = False
     """Something to pass under, like a tunnel bar: downward ground rays continue below it, while
     the upward overhead scan still sees it."""
     wall: bool = False
     """Tall enough to contain the start of a downward ground ray (over ~1 m, like a tilt
     passage's walls): a ray starting inside it reads it as a wall, not the floor beside it."""
+    scanned: bool = True
+    """Seen by the scans' rays. False puts it in the decoration's geom group: it still collides
+    and is drawn, but every ray (height scan, overhead scan, the height under the robot)
+    passes through it to whatever lies beyond, like an air vent's walls."""
     solref: tuple[float, float] | None = None
     solimp: tuple[float, float, float] | None = None
     """Soft ground such as sand or foam; None keeps MuJoCo's stiff contact."""
@@ -80,13 +86,15 @@ class Box:
             attrs = [
                 f'name="{self.name}"',
                 f'type="{self.shape}"',
-                TERRAIN_GEOM_ATTRS,
+                TERRAIN_GEOM_ATTRS if self.scanned else TERRAIN_GEOM_ATTRS.replace('group="1"', 'group="2"'),
                 'condim="3"',
                 f'pos="{self.pos[0]:.4f} {self.pos[1]:.4f} {self.pos[2]:.4f}"',
                 f'size="{self.size[0]:.4f} {self.size[1]:.4f} {self.size[2]:.4f}"',
                 f'friction="{self.friction[0]} {self.friction[1]} {self.friction[2]}"',
                 f'contype="{self.contype}"',
             ]
+            if self.conaffinity != 1:
+                attrs.append(f'conaffinity="{self.conaffinity}"')
             if self.density is not None:
                 attrs.append(f'density="{self.density:g}"')
         if self.quat is not None:
@@ -178,7 +186,14 @@ class TerrainBody:
             else:
                 joint += ' limited="false"'
             lines.append(f"      <joint {joint}/>")
-        lines.extend("  " + geom.to_xml() for geom in self.geoms if visuals or not geom.visual)
+        written = [geom for geom in self.geoms if visuals or not geom.visual]
+        if all(geom.visual for geom in written):
+            # Decoration alone (or nothing, when not rendering) weighs nothing, which MuJoCo,
+            # taking inertia from geoms, refuses to compute a body from: a gram it never draws,
+            # scans or collides with.
+            lines.append(f'      <geom name="{self.name}_mass" type="sphere" size="0.01" mass="0.001" '
+                         'contype="0" conaffinity="0" group="2" rgba="0 0 0 0"/>')
+        lines.extend("  " + geom.to_xml() for geom in written)
         lines.append("    </body>")
         return "\n".join(lines)
 
@@ -244,6 +259,9 @@ class TerrainSpec:
     waypoints: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
     waypoint_speed_boost: np.ndarray = field(default_factory=lambda: np.zeros(0))
     """m/s added to each waypoint's sampled speed command (a module's sprint); empty for none."""
+    waypoint_exit_flat: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    """Flat metres before each waypoint, past its module's last hazard: a module's run-out at its
+    last waypoint, 0 elsewhere. The speed profile speeds up there for a faster module ahead."""
     waypoint_modules: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     """Index into ``modules`` of the module each waypoint belongs to (0 the start pad, -1 the
     finish), so the per-skill curriculum can credit a pass or a failure; empty for courses

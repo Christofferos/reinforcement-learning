@@ -98,6 +98,9 @@ class ParkourEnv(gym.Env):
         self._difficulty = float(self.cfg.terrain.difficulty)
         self._curriculum_successes = deque(maxlen=self.cfg.terrain.curriculum_window)
         self._curriculum_early_failures = deque(maxlen=self.cfg.terrain.curriculum_window)
+        self._pace = float(self.cfg.pace)  # the speed curriculum (with skill_speed_factor)
+        self._pace_results = deque(maxlen=max(1, self.cfg.pace_window))
+        self._pace_covered = self._pace_asked = 0.0
         # Per-skill levels (empty unless cfg.terrain.per_skill_difficulty) and each skill's
         # recent module passes; this episode's module results wait for its end.
         self._skill_difficulty: dict[str, float] = {}
@@ -106,9 +109,19 @@ class ParkourEnv(gym.Env):
             skills = terrain.params.get("skills", DEFAULT_SKILLS)
             self._skill_difficulty = {skill: self._clip_difficulty(terrain.difficulty) for skill in skills}
             self._skill_results = {skill: deque(maxlen=terrain.skill_window) for skill in skills}
-            self.set_difficulty({**self._skill_difficulty, **(terrain.skill_difficulty or {})})
         self._built_skill_difficulty: dict[str, float] = {}
-        self._module_results: list[tuple[str, bool]] = []
+        # The per-skill speed curriculum (cfg.skill_speed_curriculum): each capped skill's speed
+        # level, m/s, and its recent module attempts passed at speed; filled by set_difficulty.
+        self._speed_skills = tuple(
+            skill for skill in self._skill_difficulty
+            if skill in self.cfg.skill_speed_cap or skill in self.cfg.skill_speed_factor
+        ) if self.cfg.skill_speed_curriculum else ()  # uncapped ones (the sprints) without a ceiling
+        self._skill_speed: dict[str, float] = {}
+        self._speed_results = {skill: deque(maxlen=terrain.skill_window) for skill in self._speed_skills}
+        self._module_covered: dict[int, list[float]] = {}  # this episode's covered and asked speed per module
+        self._module_results: list[tuple[str, bool, str, bool | None]] = []
+        if terrain.per_skill_difficulty:
+            self.set_difficulty({**self._skill_difficulty, **(terrain.skill_difficulty or {})})
         self._episode_credited = False
         self._reset_count = 0
         self._mujoco_renderer = None
@@ -165,9 +178,10 @@ class ParkourEnv(gym.Env):
         self.model = mujoco.MjModel.from_xml_path(str(xml_path))
         self.data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, self.data)
-        self._ceiling_geom_ids = frozenset(
-            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, box.name)
-            for box in self.terrain.boxes if box.ceiling
+        ceilings = [box for box in self.terrain.boxes if box.ceiling]
+        ceilings += [geom for body in self.terrain.bodies for geom in body.geoms if geom.ceiling and not geom.visual]
+        self._ceiling_geom_ids = frozenset(  # moving ones too, such as an open vent grille
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, box.name) for box in ceilings
         )
         self._wall_geom_ids = frozenset(
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, box.name)
@@ -282,10 +296,19 @@ class ParkourEnv(gym.Env):
                 raise RuntimeError(f"default_joint_pos joint '{name}' not found in the scene")
             self._init_qpos[self.model.jnt_qposadr[joint_id]] = angle
         self._default_act_pos = self._init_qpos[self._act_qpos_adr].copy()
+        self._action_scale = np.array([
+            self.cfg.position_action_scale * next(
+                (scale for suffix, scale in self.cfg.joint_action_scale.items()
+                 if self.model.actuator(i).name.endswith("_" + suffix)), 1.0)
+            for i in range(self.model.nu)
+        ])
         self._init_qvel = np.zeros(self.model.nv)
         self._waypoints = self._resolve_waypoints(self.terrain.waypoints)
         self._waypoint_speeds = np.zeros(len(self._waypoints))
+        self._entry_speeds = np.zeros(len(self._waypoints))
+        self._spawn_xy = np.zeros(2)
         self._velocity_error_sum = 0.0
+        self._pace_covered = self._pace_asked = 0.0
         self._episode_speed_sum = 0.0
         self._episode_height_sum = 0.0
         self._episode_height_samples = 0
@@ -414,19 +437,26 @@ class ParkourEnv(gym.Env):
         self._start_target_index = start_index
         self._vertical_debt = 0.0
         self._module_results = []
+        self._module_covered = {}
         self._episode_credited = False
         self._zero_command = False
         if self.cfg.command_speed_range is not None:
             shift = self.cfg.command_speed_difficulty_shift * float(np.clip(self.terrain.difficulty, 0.0, 1.0))
             low, high = self.cfg.command_speed_range
-            self._waypoint_speeds = rng.uniform(low + shift, high + shift, size=len(self._waypoints))
-            boost = self.terrain.waypoint_speed_boost
-            if len(boost) == len(self._waypoint_speeds):
-                self._waypoint_speeds += boost  # a module's sprint, such as a run
+            if self.cfg.skill_speed_factor:
+                self._waypoint_speeds = self._paced_speeds(rng)
+            else:
+                self._waypoint_speeds = rng.uniform(low + shift, high + shift, size=len(self._waypoints))
+                boost = self.terrain.waypoint_speed_boost
+                if len(boost) == len(self._waypoint_speeds):
+                    self._waypoint_speeds += boost  # a module's sprint, such as a run
             if self.cfg.zero_command_prob and rng.random() < self.cfg.zero_command_prob:
                 self._waypoint_speeds[:] = 0.0
                 self._zero_command = True
+        self._spawn_xy = self.data.qpos[0:2].copy()
+        self._entry_speeds = self._profile_entry_speeds()
         self._velocity_error_sum = 0.0
+        self._pace_covered = self._pace_asked = 0.0
         self._episode_speed_sum = 0.0
         self._episode_height_sum = 0.0
         self._episode_height_samples = 0
@@ -487,7 +517,7 @@ class ParkourEnv(gym.Env):
             self.data.ctrl[:] = low + (applied + 1.0) * 0.5 * (high - low)
             mujoco.mj_step(self.model, self.data, nstep=self.cfg.frame_skip)
             return
-        target = self._default_act_pos + self.cfg.position_action_scale * applied
+        target = self._default_act_pos + self._action_scale * applied
         target = np.where(
             self._act_limited,
             np.clip(target, self._act_joint_range[:, 0], self._act_joint_range[:, 1]),
@@ -563,7 +593,8 @@ class ParkourEnv(gym.Env):
                 count += 1
         return count
 
-    def _update_gait_state(self, travel_direction: np.ndarray | None = None) -> tuple[float, float, float, float]:
+    def _update_gait_state(self, travel_direction: np.ndarray | None = None,
+                           command_speed: float = 0.0) -> tuple[float, float, float, float]:
         """Advance per-foot swing/stance clocks; return (single-stance mode time, step-ahead, slide speed,
         step asymmetry).
 
@@ -578,7 +609,8 @@ class ParkourEnv(gym.Env):
         self._feet_air_time = np.where(in_contact, 0.0, self._feet_air_time + self.dt)
         mode_time = np.where(in_contact, self._feet_contact_time, self._feet_air_time)
         single_stance = int(in_contact.sum()) == 1
-        air_time_reward = float(np.min(mode_time)) if single_stance else 0.0
+        flight = not in_contact.any() and command_speed >= self.cfg.reward.feet_air_time_flight_speed
+        air_time_reward = float(np.min(mode_time)) if single_stance or flight else 0.0
         step_ahead = 0.0
         step_asymmetry = 0.0
         if len(touchdown) == 1 and len(self._foot_body_ids) == 2:
@@ -587,7 +619,9 @@ class ParkourEnv(gym.Env):
                 direction = mdp.quat_to_mat(self.root_quat)[:2, 0] if travel_direction is None else travel_direction
                 offset = self.data.xpos[self._foot_body_ids[foot], :2] - self.data.xpos[self._foot_body_ids[1 - foot], :2]
                 step = float(direction @ offset)
-                step_ahead = float(np.clip(step / self.cfg.reward.feet_step_ahead_margin, -1.0, 1.0))
+                reward = self.cfg.reward
+                margin = max(reward.feet_step_ahead_margin, reward.feet_step_ahead_margin_time * command_speed)
+                step_ahead = float(np.clip(step / margin, -1.0, 1.0))
                 if np.isfinite(self._last_step_length[1 - foot]):
                     step_asymmetry = abs(step - self._last_step_length[1 - foot])
                 self._last_step_length[foot] = step
@@ -892,7 +926,80 @@ class ParkourEnv(gym.Env):
 
     @property
     def command_speed(self) -> float:
-        return float(self._waypoint_speeds[min(self._target_index, len(self._waypoint_speeds) - 1)])
+        """The speed asked of the robot now: its target waypoint's, shaped by the speed profile
+        (``ParkourEnvCfg.speed_accel``) when that is on."""
+        index = min(self._target_index, len(self._waypoint_speeds) - 1)
+        if self.cfg.speed_accel is None or not self._waypoint_speeds.any():
+            return float(self._waypoint_speeds[index])
+        start, end = self._segment(index)
+        length = float(np.linalg.norm(end - start))
+        along = float((self.root_pos[:2] - start) @ (end - start)) / length if length > 1e-9 else 0.0
+        return self._profiled_speed(index, along, self._entry_speeds[index])
+
+    def _segment(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        """The stretch towards waypoint ``index`` in the plane: from the previous waypoint (the
+        spawn point for the first target) to it."""
+        start = self._spawn_xy if index <= self._start_target_index else self._waypoints[index - 1, :2]
+        return start, self._waypoints[index, :2]
+
+    def _profiled_speed(self, index: int, along: float, entry: float) -> float:
+        """The speed profile's command ``along`` metres into the stretch towards waypoint
+        ``index``, entered at ``entry`` m/s: rising from it at ``speed_accel``, falling at
+        ``speed_decel`` to a slower next stretch's speed by the waypoint switch, and rising over
+        the module's run-out towards a faster one."""
+        cfg = self.cfg
+        accel = cfg.speed_accel
+        decel = cfg.speed_decel if cfg.speed_decel is not None else accel
+        speeds = self._waypoint_speeds
+        start, end = self._segment(index)
+        length = float(np.linalg.norm(end - start))
+        along = float(np.clip(along, 0.0, length))
+        own = float(speeds[index])
+        cap = own
+        command = np.sqrt(entry**2 + 2.0 * accel * along)
+        if index + 1 < len(speeds):
+            ahead = float(speeds[index + 1])
+            if ahead < own:  # slow into the next module
+                left = max(0.0, length - along - cfg.waypoint_radius)
+                command = min(command, np.sqrt(ahead**2 + 2.0 * decel * left))
+            elif ahead > own:  # fast out of this one, over its run-out
+                flats = self.terrain.waypoint_exit_flat
+                zone = (flats[index] if len(flats) == len(speeds) else 0.0) - cfg.speed_up_recovery
+                into = along - (length - zone)
+                if zone > 0.0 and into > 0.0:
+                    cap = min(ahead, np.sqrt(own**2 + 2.0 * accel * into))
+        return float(min(cap, command))
+
+    def _command_time(self, indices) -> float:
+        """Seconds it takes to cover the stretches towards waypoints ``indices`` at exactly the
+        commanded speed: the speed profile's ramps included, or each stretch at its waypoint's
+        speed without it. A run's clock is set from this, so slowing down as the command asks
+        before a slower module never runs it out."""
+        total = 0.0
+        for index in indices:
+            start, end = self._segment(index)
+            length = float(np.linalg.norm(end - start))
+            if self.cfg.speed_accel is None:
+                total += length / max(float(self._waypoint_speeds[index]), 1e-3)
+                continue
+            steps = max(1, int(np.ceil(length / 0.02)))
+            for along in (np.arange(steps) + 0.5) * length / steps:
+                total += length / steps / max(self._profiled_speed(index, along, self._entry_speeds[index]), 1e-3)
+        return total
+
+    def _profile_entry_speeds(self) -> np.ndarray:
+        """Each stretch's speed where the robot enters it: the profile's at the previous
+        waypoint's switch, ``waypoint_radius`` short of it. The first target's is its own
+        speed, so the start asks for speed at once, as before."""
+        speeds = self._waypoint_speeds
+        entries = speeds.copy()
+        if self.cfg.speed_accel is None or not speeds.any():
+            return entries
+        for index in range(self._start_target_index, len(speeds) - 1):
+            start, end = self._segment(index)
+            switch = float(np.linalg.norm(end - start)) - self.cfg.waypoint_radius
+            entries[index + 1] = self._profiled_speed(index, switch, entries[index])
+        return entries
 
     def _advance_waypoint(self) -> bool:
         if self._target_index >= len(self._waypoints) - 1:
@@ -908,7 +1015,8 @@ class ParkourEnv(gym.Env):
         if self._distance_to_target() < self.cfg.waypoint_radius:
             module = self._waypoint_module(self._target_index)
             if module > 0 and self._waypoint_module(self._target_index + 1) != module:
-                self._module_results.append((self.terrain.modules[module], True, self._module_kind(module)))
+                self._module_results.append(
+                    (self.terrain.modules[module], True, self._module_kind(module), self._at_speed(module, True)))
             self._target_index += 1
             self._waypoints_reached += 1
             self._best_distance = self._distance_to_target()
@@ -958,6 +1066,17 @@ class ParkourEnv(gym.Env):
         desired_velocity = speed * to_target / norm if norm > 1e-6 else np.zeros(2)
         velocity_error_squared = float(np.sum(np.square(self.data.qvel[:2] - desired_velocity)))
         self._velocity_error_sum += np.sqrt(velocity_error_squared)
+        speed_toward = float(self.data.qvel[:2] @ (to_target / norm)) if norm > 1e-6 else 0.0
+        if speed > 0.0 and self._judges_pace():  # the pace curriculum's covered share of the commanded speed
+            self._pace_covered += min(max(speed_toward, 0.0), speed)
+            self._pace_asked += speed
+        if speed > 0.0 and self._speed_skills:  # each module's own, for the skill speed curriculum
+            module = self._waypoint_module(self._target_index)
+            if module > 0:
+                covered = self._module_covered.setdefault(module, [0.0, 0.0, 0])
+                covered[0] += min(max(speed_toward, 0.0), speed)
+                covered[1] += speed
+                covered[2] += 1
 
         surface_z = self._terrain_height_below(self.root_pos[:2], self.root_pos[2] + 0.1)
         height_above_terrain = self.root_pos[2] - surface_z if np.isfinite(surface_z) else 99.0
@@ -996,7 +1115,7 @@ class ParkourEnv(gym.Env):
         self._bad_height_steps = self._bad_height_steps + 1 if low_height else 0
         self._bad_orientation_steps = self._bad_orientation_steps + 1 if tilted else 0
         air_time_reward, step_ahead, slide_speed, step_asymmetry = self._update_gait_state(
-            to_target / norm if norm > 1e-6 else None
+            to_target / norm if norm > 1e-6 else None, command_speed=speed,
         )
         height_error = self._height_reward_error(surface_z)
         terminated, reason = mdp.check(
@@ -1041,6 +1160,7 @@ class ParkourEnv(gym.Env):
             fell=fell,
             target_speed=speed if cfg.command_speed_range is not None else None,
             velocity_error_squared=velocity_error_squared,
+            speed_toward=speed_toward,
             feet_air_time=air_time_reward,
             feet_step_ahead=step_ahead,
             feet_step_asymmetry=step_asymmetry,
@@ -1224,50 +1344,63 @@ class ParkourEnv(gym.Env):
             return 0.0
         return max(0.0, self._robot_top_z() - (ceiling - self.cfg.reward.base_height_clearance_margin))
 
+    def observation_slices(self) -> dict[str, slice]:
+        """Where each observation term sits in one frame of the observation, as the policy sees it."""
+        if not getattr(self, "_observation_slices", None):
+            self._compute_observation()
+        return dict(self._observation_slices)
+
     def _compute_observation(self) -> np.ndarray:
         cfg = self.cfg.observation
         rng = self.np_random
         rot = mdp.quat_to_mat(self.root_quat)
         parts: list[np.ndarray] = []
+        slices: dict[str, slice] = {}
+
+        def add(name: str, values: np.ndarray) -> None:
+            start = sum(len(part) for part in parts)
+            slices[name] = slice(start, start + len(values))
+            parts.append(values)
 
         if cfg.base_lin_vel:
-            parts.append(rot.T @ self.data.qvel[0:3] + rng.normal(0, cfg.noise_lin_vel, 3))
+            add("base_lin_vel", rot.T @ self.data.qvel[0:3] + rng.normal(0, cfg.noise_lin_vel, 3))
         if cfg.base_ang_vel:
-            parts.append(self.data.qvel[3:6] + rng.normal(0, cfg.noise_ang_vel, 3))
+            add("base_ang_vel", self.data.qvel[3:6] + rng.normal(0, cfg.noise_ang_vel, 3))
         if cfg.projected_gravity:
-            parts.append(mdp.projected_gravity(self.root_quat) + rng.normal(0, cfg.noise_gravity, 3))
+            add("projected_gravity", mdp.projected_gravity(self.root_quat) + rng.normal(0, cfg.noise_gravity, 3))
         if cfg.base_height:
             surface = self._terrain_height_below(self.root_pos[:2], self.root_pos[2] + 0.1)
             height = self.root_pos[2] - surface if np.isfinite(surface) else cfg.scan_max_depth
-            parts.append(np.array([np.clip(height, -5.0, 5.0)]))
+            add("base_height", np.array([np.clip(height, -5.0, 5.0)]))
         if cfg.joint_pos:
-            parts.append(
+            add("joint_pos", 
                 self.data.qpos[self._robot_qpos_adr]
                 + rng.normal(0, cfg.noise_joint_pos, len(self._robot_qpos_adr))
             )
         if cfg.joint_vel:
-            parts.append(
+            add("joint_vel", 
                 self.data.qvel[self._robot_dof_adr]
                 + rng.normal(0, cfg.noise_joint_vel, len(self._robot_dof_adr))
             )
         if cfg.last_action:
-            parts.append(self._prev_action)
+            add("last_action", self._prev_action)
         if cfg.waypoint_command:
             command = []
             for offset in range(self.cfg.waypoint_lookahead):
                 delta = self._target(offset) - self.root_pos
                 command.append(rot.T @ delta)
-            parts.append(np.concatenate(command))
+            add("waypoint_command", np.concatenate(command))
         if cfg.speed_command:
-            parts.append(np.array([self.command_speed]))
+            add("speed_command", np.array([self.command_speed]))
         if cfg.height_scan:
-            parts.append(self._height_scan_obs())
+            add("height_scan", self._height_scan_obs())
         if cfg.overhead_scan:
             overhead = self._overhead_scan_obs()
             if cfg.overhead_scan_observation:
-                parts.append(overhead)
+                add("overhead_scan", overhead)
 
         obs = np.concatenate(parts) if parts else np.zeros(1)
+        self._observation_slices = slices  # one frame's layout, for observation_slices()
         if cfg.history_length > 1:
             if not self._obs_history:
                 for _ in range(cfg.history_length):
@@ -1393,12 +1526,21 @@ class ParkourEnv(gym.Env):
                 if not self._episode_credited:
                     module = self._waypoint_module(self._target_index)
                     if reason != "goal" and module > 0:  # it ended short of this module's end
-                        self._module_results.append((self.terrain.modules[module], False, self._module_kind(module)))
+                        self._module_results.append(
+                            (self.terrain.modules[module], False, self._module_kind(module), self._at_speed(module, False)))
                     # At the skills' levels (what promotion counts), and the review/preview rest.
-                    info["module_results"] = [(s, p) for s, p, k in self._module_results if k == "level"]
-                    info["module_practice_results"] = [r for r in self._module_results if r[2] != "level"]
+                    info["module_results"] = [(s, p) for s, p, k, _ in self._module_results if k == "level"]
+                    info["module_practice_results"] = [(s, p, k) for s, p, k, _ in self._module_results if k != "level"]
+                    if self._skill_speed:
+                        info["skill_speed"] = dict(self._skill_speed)
+                        info["module_speed_results"] = [
+                            (s, fast) for s, _, k, fast in self._module_results if k == "level" and fast is not None]
+            if self.cfg.skill_speed_factor and self._pace_asked > 0.0:
+                info["pace"] = self._pace
+                info["speed_covered"] = self._pace_covered / self._pace_asked
             if not self._zero_command and not (self._skill_difficulty and self._episode_credited):
                 self._update_curriculum(info["course_completion"], success=info["is_success"])
+                self._update_pace()
             self._episode_credited = True  # each module result counts once per episode
         return info
 
@@ -1436,12 +1578,26 @@ class ParkourEnv(gym.Env):
         restores) and a dict sets the skills it names, leaving the rest; skills outside this
         course's mix are ignored. Without them only a number is accepted.
         """
+        if isinstance(difficulty, dict) and "pace" in difficulty:
+            difficulty = dict(difficulty)
+            low, high = self.cfg.pace_range
+            self._pace = float(np.clip(difficulty.pop("pace"), low, high))
+            self._pace_results.clear()
         if self._skill_difficulty:
             levels = difficulty if isinstance(difficulty, dict) else dict.fromkeys(self._skill_difficulty, difficulty)
+            speeds = {key[len("speed:"):]: value for key, value in levels.items() if key.startswith("speed:")}
             for skill, level in levels.items():
                 if skill in self._skill_difficulty:
                     self._skill_difficulty[skill] = self._clip_difficulty(level)
-            for window in self._skill_results.values():
+            # Speed levels: as saved, else (an older checkpoint, a new skill, a level set by hand)
+            # the skill's cap at its level, where it starts.
+            for skill in self._speed_skills:
+                if skill in speeds:
+                    self._skill_speed[skill] = float(np.clip(speeds[skill], self.cfg.skill_speed_floor,
+                                                             self._speed_ceiling(skill)))
+                elif skill in levels or skill not in self._skill_speed:
+                    self._skill_speed[skill] = self._starting_speed(skill)
+            for window in (*self._skill_results.values(), *self._speed_results.values()):
                 window.clear()
             self._difficulty = self._mean_skill_difficulty()
         elif isinstance(difficulty, dict):
@@ -1453,16 +1609,101 @@ class ParkourEnv(gym.Env):
         self._curriculum_early_failures.clear()
 
     def curriculum_state(self) -> float | dict[str, float]:
-        """What a checkpoint saves and ``set_difficulty`` restores: the course's level, or each skill's."""
-        return dict(self._skill_difficulty) if self._skill_difficulty else self._difficulty
+        """What a checkpoint saves and ``set_difficulty`` restores: the course's level, or each
+        skill's, with the speed curriculum's ``pace`` when it runs."""
+        if not self._skill_difficulty:
+            return self._difficulty
+        state = dict(self._skill_difficulty)
+        if self.cfg.skill_speed_factor:
+            state["pace"] = self._pace
+        state.update({f"speed:{skill}": speed for skill, speed in self._skill_speed.items()})
+        return state
+
+    def _judges_pace(self) -> bool:
+        """Whether this step counts for the pace: under the skill speed curriculum, a step whose
+        command the pace set (the start and finish pads, a skill without a speed level); else one
+        on a ``pace_skills`` module, or any without them. Judged on modules with their own lower
+        speed levels (gap, stones), procedural_0.0.13's pace ran away to its 7 m/s ceiling while
+        its runs averaged 4.8 m/s."""
+        module = self._waypoint_module(self._target_index)
+        if self._skill_speed:
+            return module <= 0 or self.terrain.modules[module] not in self._skill_speed
+        skills = self.cfg.pace_skills
+        if not skills:
+            return True
+        return module > 0 and self.terrain.modules[module] in skills
+
+    def _speed_cap(self, skill: str) -> float:
+        """m/s ``skill``'s commands never exceed: its speed level under the skill speed
+        curriculum, else ``_static_speed_cap``."""
+        if skill in self._skill_speed:
+            return self._skill_speed[skill]
+        return self._static_speed_cap(skill)
+
+    def _starting_speed(self, skill: str) -> float:
+        """Where a skill's speed level starts: what the pace asks of it, at most its cap."""
+        factor = self.cfg.skill_speed_factor.get(skill, self.cfg.default_speed_factor)
+        return round(float(max(self.cfg.skill_speed_floor, min(self._pace * factor, self._static_speed_cap(skill)))), 6)
+
+    def _speed_ceiling(self, skill: str) -> float:
+        """The highest a skill's speed level goes: its cap plus ``skill_speed_headroom``."""
+        return self._static_speed_cap(skill) + self.cfg.skill_speed_headroom
+
+    def _static_speed_cap(self, skill: str) -> float:
+        """``skill_speed_cap`` for ``skill``: fixed, or for a (level 0, level 1) pair rising with
+        the skill's level, so promotion speeds a skill up and demotion slows it back down."""
+        cap = self.cfg.skill_speed_cap.get(skill, np.inf)
+        if isinstance(cap, (tuple, list)):
+            level = self._skill_difficulty[skill] if skill in self._skill_difficulty else self.terrain.difficulty
+            cap = cap[0] + (cap[1] - cap[0]) * float(np.clip(level, 0.0, 1.0))
+        return float(cap)
+
+    def _paced_speeds(self, rng) -> np.ndarray:
+        """Each waypoint's speed command: the pace times its module's ``skill_speed_factor``, at most
+        its ``_speed_cap``."""
+        cfg = self.cfg
+        owners = self.terrain.waypoint_modules
+        speeds = np.full(len(self._waypoints), self._pace * cfg.default_speed_factor)
+        if len(owners) == len(self._waypoints):
+            for i, owner in enumerate(owners):
+                if owner > 0:
+                    skill = self.terrain.modules[owner]
+                    if skill in self._skill_speed:  # its own speed level, not the pace's
+                        speeds[i] = self._skill_speed[skill]
+                    else:
+                        speeds[i] = min(self._pace * cfg.skill_speed_factor.get(skill, cfg.default_speed_factor),
+                                        self._speed_cap(skill))
+        jitter = rng.uniform(1.0 - cfg.speed_jitter, 1.0 + cfg.speed_jitter, size=len(speeds))
+        return speeds * jitter
+
+    def _update_pace(self) -> None:
+        """At an episode's end: the share of the commanded speed covered joins the window, and a
+        full window moves the pace a step (``pace_promote`` / ``pace_demote``)."""
+        cfg = self.cfg
+        if not (cfg.skill_speed_factor and cfg.terrain.curriculum) or self._pace_asked <= 0.0:
+            return
+        self._pace_results.append(self._pace_covered / self._pace_asked)
+        if len(self._pace_results) < cfg.pace_window:
+            return
+        covered = float(np.mean(self._pace_results))
+        low, high = cfg.pace_range
+        pace = self._pace
+        if covered >= cfg.pace_promote:
+            pace = min(high, pace + cfg.pace_step)
+        elif covered < cfg.pace_demote:
+            pace = max(low, pace - cfg.pace_step)
+        if pace != self._pace:
+            self._pace = round(pace, 6)
+            self._pace_results.clear()
 
     def _update_skill_levels(self) -> None:
         """Move each skill whose window of module attempts is full: up a step at
         ``skill_promote_rate`` passes or more, down one below ``skill_demote_rate``."""
         cfg = self.cfg.terrain
-        for skill, passed, kind in self._module_results:
+        for skill, passed, kind, fast in self._module_results:
             if kind != "level":
                 continue  # review and preview modules are practice, not the level's test
+            self._update_skill_speed(skill, fast)
             window = self._skill_results.get(skill)
             if window is None:
                 continue
@@ -1478,7 +1719,42 @@ class ParkourEnv(gym.Env):
             if level != self._skill_difficulty[skill]:
                 self._skill_difficulty[skill] = level
                 window.clear()
+                if skill in self._speed_results:  # its attempts at speed were on the old level
+                    self._speed_results[skill].clear()
         self._difficulty = self._mean_skill_difficulty()
+
+    def _at_speed(self, module: int, passed: bool) -> bool | None:
+        """Whether a module attempt counts as passed at speed for the skill speed curriculum:
+        passed, covering ``skill_speed_covered`` of the speed it asked for and averaging within
+        ``skill_speed_gap`` m/s of it. None when it asked for none (a zero-command episode),
+        which counts neither way."""
+        if not self._speed_skills:
+            return None
+        covered, asked, steps = self._module_covered.get(module, (0.0, 0.0, 0))
+        if asked <= 0.0:
+            return None
+        close = (asked - covered) / steps <= self.cfg.skill_speed_gap
+        return bool(passed and covered / asked >= self.cfg.skill_speed_covered and close)
+
+    def _update_skill_speed(self, skill: str, fast: bool | None) -> None:
+        """One module attempt for ``skill``'s speed level: a full window moves it a step up at
+        ``skill_promote_rate`` passed at speed, a step down below ``skill_demote_rate``."""
+        window = self._speed_results.get(skill)
+        if window is None or fast is None:
+            return
+        window.append(fast)
+        terrain = self.cfg.terrain
+        if len(window) < terrain.skill_window:
+            return
+        rate = sum(window) / len(window)
+        speed = self._skill_speed[skill]
+        if rate >= terrain.skill_promote_rate:
+            speed = min(self._speed_ceiling(skill), speed + self.cfg.skill_speed_step)
+        elif rate < terrain.skill_demote_rate:
+            speed = max(self.cfg.skill_speed_floor, speed - self.cfg.skill_speed_step)
+        if speed != self._skill_speed[skill]:
+            self._skill_speed[skill] = round(speed, 6)
+            window.clear()
 
     def _update_curriculum(self, completion: float, *, success: bool = False) -> None:
         cfg = self.cfg.terrain

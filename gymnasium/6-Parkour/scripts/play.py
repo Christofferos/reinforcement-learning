@@ -18,9 +18,10 @@ mean over the training workers for a per-skill run, so courses look as they did 
 otherwise the task's starting difficulty. A skill the checkpoint never trained, such as a newly
 added module, starts at the task's starting difficulty.
 
-Procedural courses draw from every module, experimental ones included, each equally likely, so
-evaluation sees them all; ``--training-mix`` draws only the training skills, also each equally
-likely, and ``--skills`` names the modules.
+Procedural courses draw from every module but those in ``LEFT_OUT`` (the trampoline),
+experimental ones included, each equally likely, so evaluation sees them all; ``--training-mix``
+draws only the training skills, also each equally likely, and ``--skills`` names the modules
+(the trampoline too).
 """
 
 from __future__ import annotations
@@ -98,10 +99,21 @@ def configure_difficulty(cfg, requested: float | None, checkpoint: str | None) -
     return source
 
 
+def session_seed(requested: int | None) -> int:
+    """The first episode's seed: ``requested``, or a random one. Every session used to start at 0,
+    so the same few courses came first each time (seeds 0-4 of procedural_0.0.13's levels held
+    no water tank)."""
+    return int(np.random.default_rng().integers(0, 1_000_000)) if requested is None else requested
+
+
+LEFT_OUT = ("trampoline",)
+"""Modules playback leaves out unless named with ``--skills``."""
+
+
 def configure_skills(cfg, skills: list[str] | None, training_mix: bool) -> str:
     """Pick the modules playback courses draw from, each equally likely, and say which: ``skills``
-    if named, the training skills with ``training_mix``, otherwise every module (experimental
-    ones included). Only parkour courses have modules."""
+    if named, the training skills with ``training_mix``, otherwise every module but ``LEFT_OUT``
+    (experimental ones included). Only parkour courses have modules."""
     from g1_parkour.terrain.parkour import MODULES
 
     if cfg.terrain.kind != "parkour":
@@ -112,8 +124,9 @@ def configure_skills(cfg, skills: list[str] | None, training_mix: bool) -> str:
     if training_mix:
         chosen = tasks.equal_module_mix(cfg)
         return f"modules: the {len(chosen)} training skills, equally likely"
-    tasks.equal_module_mix(cfg, tuple(MODULES))
-    return f"modules: all {len(MODULES)}, equally likely (--training-mix for the training skills only)"
+    chosen = tasks.equal_module_mix(cfg, tuple(m for m in MODULES if m not in LEFT_OUT))
+    return (f"modules: all {len(chosen)} but {', '.join(LEFT_OUT)}, equally likely "
+            "(--training-mix for the training skills only)")
 
 
 def make_fullscreen(env) -> bool:
@@ -161,7 +174,9 @@ def main() -> None:
     parser.add_argument("--windowed", action="store_true", help="open the viewer in a window instead of fullscreen")
     parser.add_argument("task", nargs="?", default="Procedural")
     parser.add_argument("--algo", default="PPO")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=None,
+                        help="first episode's seed (each next one adds 1); by default a random one, printed so the "
+                             "session can be replayed. It was 0, so every session replayed the same first courses")
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--viewer", choices=["human", "none"], default="human")
     parser.add_argument("--difficulty", type=float, default=None,
@@ -172,11 +187,13 @@ def main() -> None:
                              "which training does not use yet, each at its saved level or --difficulty")
     parser.add_argument("--training-mix", action="store_true",
                         help="Procedural courses from the training skills only, each equally often; by default "
-                             "playback draws every module, experimental ones included, equally often")
+                             "playback draws every module but the trampoline, equally often")
     args = parser.parse_args()
     if args.difficulty is not None and not 0.0 <= args.difficulty <= 1.0:
         parser.error("difficulty must be in [0, 1]")
 
+    args.seed = session_seed(args.seed)
+    print(f"seed {args.seed} (--seed {args.seed} replays these courses)")
     cfg = tasks.TASKS[args.task]()
     source = configure_difficulty(cfg, args.difficulty, args.checkpoint)
     mix = configure_skills(cfg, args.skills, args.training_mix)

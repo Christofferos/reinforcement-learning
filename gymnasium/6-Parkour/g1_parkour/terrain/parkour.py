@@ -14,7 +14,7 @@ from typing import Callable
 import numpy as np
 
 from ..mdp.events import ICE_MATERIAL, ICE_RGBA
-from .actors import CrumbleActor, ElevatorActor, RunClockActor, TrampolineActor, WindActor
+from .actors import AirLiftActor, CrumbleActor, ElevatorActor, GrilleActor, RunClockActor, TrampolineActor, WindActor
 from .core import Box, TerrainBody, TerrainSpec, WaterVolume, segment
 
 PLATFORM_THICKNESS = 0.4
@@ -40,6 +40,9 @@ class ModuleOutput:
     actors: list = field(default_factory=list)
     speed_boost: float = 0.0
     """m/s added to the speed command of every waypoint of the module, as a sprint."""
+    exit_flat: float = 0.0
+    """Flat metres before the module's last waypoint, past its last hazard (its run-out), where
+    the speed profile may speed up for a faster module ahead; 0 for none."""
 
 
 def _lerp(low: float, high: float, t: float) -> float:
@@ -87,16 +90,18 @@ def _slope(name: str, x0: float, z0: float, length: float, angle: float, y: floa
 # --------------------------------------------------------------------------------------
 
 RUN_CLOCK_SHARE: tuple[float, float] | None = None
-"""Off for now. As (0.5, 0.65): the share of the run's commanded speed the robot must average
-across it at ``d`` = 0 and 1, or the episode ends ``"too_slow"`` (``RunClockActor``).
-procedural_0.0.6 averaged 64%, 59% and 55% of it at d = 0, 0.5 and 1 (1.20-1.32 m/s against
-1.90-2.41 m/s asked), whatever the boost. To come back once most skills are at high levels."""
+"""Off (the user's choice, 2026-10-20): no run ends an episode for being slow; the speed rewards
+and the pace push its speed instead. As (0.45, 0.6), on for procedural_0.0.9-0.0.12: the share
+of the run's commanded speed the robot must average across it at ``d`` = 0 and 1, or the
+episode ends ``"too_slow"`` (``RunClockActor``)."""
 
 
 def mod_run(rng, d, c: Cursor) -> ModuleOutput:
-    """A flat sprint: its waypoints ask for the course's sampled speed plus 0.5 m/s at d = 0 to
-    1.0 m/s at d = 1. With ``RUN_CLOCK_SHARE`` set it also runs against a clock."""
-    length = _lerp(3.0, 2.0, d) + rng.uniform(0.0, 1.0)
+    """A flat sprint, 6-10 m: room to reach top speed (it was 2-4 m, under 2 s at speed and mostly
+    accelerating). Its waypoints ask for the course's sampled speed plus 0.5 m/s at d = 0 to
+    1.0 m/s at d = 1, or the pace with the speed curriculum. With ``RUN_CLOCK_SHARE`` set it
+    also runs against a clock."""
+    length = _lerp(6.0, 8.0, d) + rng.uniform(0.0, 2.0)
     box = _platform(f"run_{c.index}", c.x, c.x + length, c.y, c.z, DEFAULT_WIDTH)
     actors = []
     if RUN_CLOCK_SHARE is not None:
@@ -133,7 +138,7 @@ def mod_gap(rng, d, c: Cursor) -> ModuleOutput:
     )
     c.x = x0 + landing
     c.z += offset
-    return ModuleOutput([box], [(x0 + 0.4, c.y, c.z), (c.x, c.y, c.z)])
+    return ModuleOutput([box], [(x0 + 0.4, c.y, c.z), (c.x, c.y, c.z)], exit_flat=landing - 0.4)
 
 
 def mod_stepping_stones(rng, d, c: Cursor) -> ModuleOutput:
@@ -168,7 +173,16 @@ def mod_stepping_stones(rng, d, c: Cursor) -> ModuleOutput:
     boxes.append(_platform(f"stone_land_{c.index}", near_edge, near_edge + EXIT_RUNOUT, c.y, c.z, DEFAULT_WIDTH))
     c.x = near_edge + EXIT_RUNOUT
     waypoints.append((c.x, c.y, c.z))
-    return ModuleOutput(boxes, waypoints)
+    return ModuleOutput(boxes, waypoints, exit_flat=EXIT_RUNOUT)
+
+
+HURDLE_HEIGHT = (0.2, 0.42)
+"""Hurdle height at ``d`` = 0 and 1, metres, growing with d². Since 2026-10-21 the top is the
+height procedural_0.0.13 had reached (level 0.85, 0.42 m): no higher is needed. Until then
+0.2-0.5 m."""
+CLIMB_RISE = (0.15, 0.43)
+"""Climb rise at ``d`` = 0 and 1, metres, growing with d². Since 2026-10-21 the top is the rise
+procedural_0.0.13 had reached (level 0.97, 0.43 m). Until then 0.15-0.45 m."""
 
 
 def mod_hurdle(rng, d, c: Cursor) -> ModuleOutput:
@@ -177,7 +191,7 @@ def mod_hurdle(rng, d, c: Cursor) -> ModuleOutput:
     # the low curriculum levels stay near what the walker can step over: procedural_0.0.2
     # passed 15/15 at 0.20 m and 3/15 at 0.24 m, and with linear growth every hurdle along a
     # d=0.38 course was already 0.24-0.31 m.
-    height = 0.2 + 0.3 * d**2
+    height = _lerp(HURDLE_HEIGHT[0], HURDLE_HEIGHT[1], d**2)
     boxes = [_platform(f"hurdle_run_{c.index}", c.x, c.x + length, c.y, c.z, DEFAULT_WIDTH)]
     wall_x = c.x + length / 2.0
     boxes.append(
@@ -190,7 +204,7 @@ def mod_hurdle(rng, d, c: Cursor) -> ModuleOutput:
         )
     )
     c.x += length
-    return ModuleOutput(boxes, [(wall_x + 0.8, c.y, c.z), (c.x, c.y, c.z)])
+    return ModuleOutput(boxes, [(wall_x + 0.8, c.y, c.z), (c.x, c.y, c.z)], exit_flat=length / 2.0 - 0.12)
 
 
 def mod_stairs(rng, d, c: Cursor, direction: int = 1) -> ModuleOutput:
@@ -216,7 +230,7 @@ def mod_stairs(rng, d, c: Cursor, direction: int = 1) -> ModuleOutput:
     boxes.append(_platform(f"stair_top_{c.index}", c.x, c.x + 1.5, c.y, c.z, DEFAULT_WIDTH))
     c.x += 1.5
     waypoints.append((c.x, c.y, c.z))
-    return ModuleOutput(boxes, waypoints)
+    return ModuleOutput(boxes, waypoints, exit_flat=1.5 + 0.4)
 
 
 def mod_stairs_down(rng, d, c: Cursor) -> ModuleOutput:
@@ -240,7 +254,7 @@ def mod_ramp(rng, d, c: Cursor) -> ModuleOutput:
     c.z += rise
     boxes.append(_platform(f"ramp_top_{c.index}", c.x, c.x + EXIT_RUNOUT, c.y, c.z, DEFAULT_WIDTH))
     c.x += EXIT_RUNOUT
-    return ModuleOutput(boxes, [(cx, c.y, cz), (c.x, c.y, c.z)])
+    return ModuleOutput(boxes, [(cx, c.y, cz), (c.x, c.y, c.z)], exit_flat=EXIT_RUNOUT)
 
 
 def mod_beam(rng, d, c: Cursor) -> ModuleOutput:
@@ -256,7 +270,7 @@ def mod_beam(rng, d, c: Cursor) -> ModuleOutput:
     c.x += length
     boxes.append(_platform(f"beam_land_{c.index}", c.x, c.x + EXIT_RUNOUT, c.y, c.z, DEFAULT_WIDTH))
     c.x += EXIT_RUNOUT
-    return ModuleOutput(boxes, [(mid, c.y, c.z), (c.x, c.y, c.z)])
+    return ModuleOutput(boxes, [(mid, c.y, c.z), (c.x, c.y, c.z)], exit_flat=EXIT_RUNOUT)
 
 
 TUNNEL_POST_LENGTH = 0.175
@@ -301,7 +315,7 @@ def mod_tunnel(rng, d, c: Cursor) -> ModuleOutput:
             )
         )
     c.x += length
-    return ModuleOutput(boxes, [(bar_x, c.y, c.z), (c.x, c.y, c.z)])
+    return ModuleOutput(boxes, [(bar_x, c.y, c.z), (c.x, c.y, c.z)], exit_flat=EXIT_RUNOUT)
 
 
 def mod_climb(rng, d, c: Cursor) -> ModuleOutput:
@@ -312,7 +326,7 @@ def mod_climb(rng, d, c: Cursor) -> ModuleOutput:
     # underside, so above a 0.4 m rise no slot opens under the riser for a foot to slip into.
     # Grows with d², like the hurdle: procedural_0.0.2 climbed 0.20 m every time, 0.24 m 10/15
     # and 0.30 m 1/15.
-    rise = 0.15 + 0.3 * d**2
+    rise = _lerp(CLIMB_RISE[0], CLIMB_RISE[1], d**2)
     x0 = c.x
     length = rng.uniform(2.0, 3.0)
     boxes = [
@@ -323,7 +337,7 @@ def mod_climb(rng, d, c: Cursor) -> ModuleOutput:
     ]
     c.x = x0 + length
     c.z += rise
-    return ModuleOutput(boxes, [(x0 + 0.5, c.y, c.z), (c.x, c.y, c.z)])
+    return ModuleOutput(boxes, [(x0 + 0.5, c.y, c.z), (c.x, c.y, c.z)], exit_flat=length - 0.5)
 
 
 def mod_lateral_shift(rng, d, c: Cursor) -> ModuleOutput:
@@ -362,7 +376,7 @@ def mod_rubble(rng, d, c: Cursor) -> ModuleOutput:
         )
     mid = c.x + field / 2.0
     c.x += length
-    return ModuleOutput(boxes, [(mid, c.y, c.z), (c.x, c.y, c.z)])
+    return ModuleOutput(boxes, [(mid, c.y, c.z), (c.x, c.y, c.z)], exit_flat=EXIT_RUNOUT)
 
 
 SAND_SOLREF = (0.05, 1.5)
@@ -464,7 +478,7 @@ def mod_water_tank(rng, d, c: Cursor) -> ModuleOutput:
     waypoints = [(x0 + 0.8, c.y, floor_z), ((x0 + x1) / 2.0, c.y, floor_z), (c.x, c.y, c.z)]
     c.x += EXIT_RUNOUT
     waypoints.append((c.x, c.y, c.z))
-    return ModuleOutput(boxes, waypoints, water)
+    return ModuleOutput(boxes, waypoints, water, exit_flat=EXIT_RUNOUT)
 
 
 # --------------------------------------------------------------------------------------
@@ -514,7 +528,7 @@ def mod_spinning_barrel(rng, d, c: Cursor) -> ModuleOutput:
     boxes.append(_platform(f"barrel_land_{c.index}", landing_x, landing_x + EXIT_RUNOUT, c.y, c.z, DEFAULT_WIDTH))
     c.x = landing_x + EXIT_RUNOUT
     waypoints.append((c.x, c.y, c.z))
-    return ModuleOutput(boxes, waypoints, bodies=bodies)
+    return ModuleOutput(boxes, waypoints, bodies=bodies, exit_flat=EXIT_RUNOUT)
 
 
 SNOW_RGBA = (0.97, 0.97, 1.0, 1.0)
@@ -599,7 +613,7 @@ def mod_icy_slide(rng, d, c: Cursor) -> ModuleOutput:
     corner_y = c.y + (DEFAULT_WIDTH / 2.0 - 0.3) * (1 if rng.random() < 0.5 else -1)
     boxes += _snowman(f"icy_slide_snowman_{c.index}", (corner_x, corner_y, c.z), np.arctan2(c.y - corner_y, -1.0))
     c.x += runout
-    return ModuleOutput(boxes, [mid, (c.x, c.y, c.z)])
+    return ModuleOutput(boxes, [mid, (c.x, c.y, c.z)], exit_flat=runout)
 
 
 def mod_seesaw(rng, d, c: Cursor) -> ModuleOutput:
@@ -652,7 +666,7 @@ def mod_seesaw(rng, d, c: Cursor) -> ModuleOutput:
     waypoints = [(pivot_x - 0.5, c.y, pivot_z - 0.5 * np.sin(rad)), (pivot_x + 0.8, c.y, pivot_z),
                  (c.x + EXIT_RUNOUT, c.y, c.z)]
     c.x += EXIT_RUNOUT
-    return ModuleOutput(boxes, waypoints, bodies=bodies)
+    return ModuleOutput(boxes, waypoints, bodies=bodies, exit_flat=EXIT_RUNOUT)
 
 
 TRAMPOLINE_STIFFNESS = 5000.0
@@ -748,7 +762,7 @@ def mod_trampoline(rng, d, c: Cursor) -> ModuleOutput:
     actor = TrampolineActor(
         (bed_x, front_x), bodies[0].joint_name, f"trampoline_bed_{c.index}", TRAMPOLINE_LAUNCH, normal=normal,
     )
-    return ModuleOutput(boxes, waypoints, bodies=bodies, actors=[actor])
+    return ModuleOutput(boxes, waypoints, bodies=bodies, actors=[actor], exit_flat=EXIT_RUNOUT)
 
 
 def mod_wind_turbine(rng, d, c: Cursor) -> ModuleOutput:
@@ -798,7 +812,7 @@ def mod_wind_turbine(rng, d, c: Cursor) -> ModuleOutput:
     )
     boxes.append(_platform(f"wind_exit_{c.index}", x1, x1 + EXIT_RUNOUT, c.y, c.z, DEFAULT_WIDTH))
     c.x = x1 + EXIT_RUNOUT
-    return ModuleOutput(boxes, [(mid, c.y, c.z), (c.x, c.y, c.z)], actors=[actor])
+    return ModuleOutput(boxes, [(mid, c.y, c.z), (c.x, c.y, c.z)], actors=[actor], exit_flat=EXIT_RUNOUT)
 
 
 SLIDING_ELEVATOR_EASE = 0.5 / 0.9
@@ -853,7 +867,7 @@ def mod_sliding_elevator(rng, d, c: Cursor) -> ModuleOutput:
     )
     waypoints = [(deck_end - 0.4, c.y, c.z), (exit_x + 0.5, c.y, c.z), (exit_x + EXIT_RUNOUT, c.y, c.z)]
     c.x = exit_x + EXIT_RUNOUT
-    return ModuleOutput(boxes, waypoints, bodies=bodies, actors=[actor])
+    return ModuleOutput(boxes, waypoints, bodies=bodies, actors=[actor], exit_flat=EXIT_RUNOUT)
 
 
 def mod_crumbling_bridge(rng, d, c: Cursor) -> ModuleOutput:
@@ -914,21 +928,30 @@ def mod_crumbling_bridge(rng, d, c: Cursor) -> ModuleOutput:
     waypoints = [(x0 + span / 2.0, c.y, surface(x0 + span / 2.0)), (c.x + EXIT_RUNOUT, c.y, c.z)]
     c.x += EXIT_RUNOUT
     actor = CrumbleActor((x0, x0 + span), names, delay=_lerp(1.0, 0.5, d))
-    return ModuleOutput(boxes, waypoints, bodies=bodies, actors=[actor])
+    return ModuleOutput(boxes, waypoints, bodies=bodies, actors=[actor], exit_flat=EXIT_RUNOUT)
 
 
-TILT_PASSAGE_WIDTH = (0.8, 0.28)
-"""Gap between the walls at ``d`` = 0 and 1, metres. 0.8 m leaves three free scan columns and is
-walked facing forward. Without touching the walls the humanoid needs 0.32-0.34 m facing forward
-in any leg pose, 0.33 m sideways in its bent-knee stance and 0.24 m sideways with straight legs,
-so 0.28 m makes it turn sideways and straighten up."""
-TILT_PASSAGE_WALL_HEIGHT = 1.0
-"""Below the shoulders (1.2-1.3 m, where the arms stick out to 0.7 m), so only the legs and hips
-have to fit, and below a standing robot's ground-ray start (~1.4 m)."""
+TILT_PASSAGE_WIDTH = (0.8, 0.35)
+"""Gap between the walls at ``d`` = 0 and 1, metres. 0.8 m leaves three free scan columns; 0.35 m
+just fits the humanoid facing forward (it touches a wall below 0.34 m standing), with its
+forearms on the 1 m wall tops like parallel bars: the skill procedural_0.0.13 learnt, shoulders
+half turned (~30 degrees), legs straight down the corridor. It narrowed to 0.28 m until
+2026-10-21, to make it turn sideways (0.24 m with straight legs), but never learnt that: it
+passed 10/12 at 0.33 m and 0/12 at 0.28 m, wedged in (9 stalls), and walking sideways would
+fight the heading, lateral-velocity and stride terms every module shares."""
+TILT_PASSAGE_WALL_HEIGHT = (0.3, 1.0)
+"""Wall height at ``d`` = 0 and 1, metres. At most below the shoulders (1.2-1.3 m, where the arms
+stick out to 0.7 m), so only the legs and hips have to fit, and below a standing robot's
+ground-ray start (~1.4 m). They start low because the height scan had never seen anything over
+the 0.45 m climbs: procedural_0.0.9 passed none of 33M steps' d = 0 passages between 1 m walls,
+which read 4.6-7.4 std on its settled normaliser, and lurched into them. Noise-free at d = 0 it
+passed 10/10 between 0.3 m walls, 9/10 at 0.45 m, 3/10 at 0.6 m and 1/10 at 0.8 m, so the walls
+grow with the level a few centimetres at a time, as the hurdles and climbs did. (Until
+2026-10-18: 1 m at every level.)"""
 
 
 def mod_tilt_passage(rng, d, c: Cursor) -> ModuleOutput:
-    """A corridor between two walls, narrowing with ``d`` until the robot has to turn sideways.
+    """A corridor between two walls, narrowing and rising with ``d`` until the robot just fits, its arms on the walls.
 
     The walls fill the floor out to its edges, so there is no way round. The width narrows
     smoothly: turned by an angle the body presents its width times cos plus its depth times sin,
@@ -937,6 +960,7 @@ def mod_tilt_passage(rng, d, c: Cursor) -> ModuleOutput:
     corridor is flat and empty, since turned sideways the scan sees only 0.4 m along it.
     """
     width = _lerp(*TILT_PASSAGE_WIDTH, d)
+    height = _lerp(*TILT_PASSAGE_WALL_HEIGHT, d)
     length = _lerp(1.5, 3.0, d)
     run_in = 1.2
     x0 = c.x + run_in
@@ -946,13 +970,13 @@ def mod_tilt_passage(rng, d, c: Cursor) -> ModuleOutput:
     for side, sign in (("l", 1), ("r", -1)):
         boxes.append(Box(
             f"tilt_wall_{c.index}_{side}",
-            pos=((x0 + x1) / 2.0, c.y + sign * (width / 2.0 + half), c.z + TILT_PASSAGE_WALL_HEIGHT / 2.0),
-            size=(length / 2.0, half, TILT_PASSAGE_WALL_HEIGHT / 2.0),
+            pos=((x0 + x1) / 2.0, c.y + sign * (width / 2.0 + half), c.z + height / 2.0),
+            size=(length / 2.0, half, height / 2.0),
             material=None, rgba=(0.62, 0.36, 0.3, 1.0), wall=True,
         ))
     waypoints = [(x0 - 0.4, c.y, c.z), ((x0 + x1) / 2.0, c.y, c.z), (x1 + EXIT_RUNOUT, c.y, c.z)]
     c.x = x1 + EXIT_RUNOUT
-    return ModuleOutput(boxes, waypoints)
+    return ModuleOutput(boxes, waypoints, exit_flat=EXIT_RUNOUT)
 
 
 BALL_RGBA = ((0.85, 0.2, 0.2, 1.0), (0.95, 0.75, 0.15, 1.0), (0.2, 0.45, 0.85, 1.0))
@@ -988,7 +1012,7 @@ def mod_ball_balance(rng, d, c: Cursor) -> ModuleOutput:
     boxes.append(_platform(f"ball_land_{c.index}", landing_x, landing_x + EXIT_RUNOUT, c.y, c.z, DEFAULT_WIDTH))
     c.x = landing_x + EXIT_RUNOUT
     waypoints.append((c.x, c.y, c.z))
-    return ModuleOutput(boxes, waypoints)
+    return ModuleOutput(boxes, waypoints, exit_flat=EXIT_RUNOUT)
 
 
 def _ceiling_slab(name: str, x0: float, z0: float, x1: float, z1: float, y: float, width: float,
@@ -1006,56 +1030,267 @@ def _ceiling_slab(name: str, x0: float, z0: float, x1: float, z1: float, y: floa
     )
 
 
-AIR_VENT_CLEARANCE = (1.2, 0.95)
-"""Height of the vent's roof above its floor at ``d`` = 0 and 1, the same all along the sloped
-duct: a deep duck-walk (the standing head top is 1.53 m), down to hands and knees (it was 1.15
-to 0.85 m, and 1.0 to 0.7 m before). Both are within ``TerminationCfg.crawl_ceiling_clearance``,
-so the crawl's lower torso and horizontal body are allowed while the upward rays see the roof."""
-AIR_VENT_EXIT_RISE = (0.15, 0.25)
-"""How far the vent's floor ramps up from its inlet to its exit, at ``d`` = 0 and 1."""
+AIR_VENT_CLEARANCE = 1.32
+"""Height of the vent's roof above its floor, the same along the whole duct and at every level: a
+duck-walk (the standing head top is 1.53 m). The level lengthens the duct instead. (Until
+2026-10-18 it fell from 1.32 m, 1.2 m before, at ``d`` = 0 to 0.95 m at ``d`` = 1, a crawl.)
+It is above ``TerminationCfg.crawl_ceiling_clearance`` (1.22 m), so the tunnel's rules apply
+under it, not the crawl's."""
+def _rounded_ceiling(names: tuple[str, str, str], a, k, b, y: float, width: float, thickness: float,
+                     radius: float, segments: int = 6, **kw) -> tuple[list[Box], float]:
+    """A roof whose underside runs from ``a`` to the corner ``k`` and on to ``b`` (x-z points),
+    the corner rounded off by an arc of ``radius`` tangent to both, as ``segments`` slabs along
+    its chords. ``names`` are the first stretch's, the arc's and the last stretch's. Returns the
+    slabs and the x where the arc meets the last stretch."""
+    a, k, b = (np.asarray(p, dtype=float) for p in (a, k, b))
+    u1, u2 = (k - a) / np.linalg.norm(k - a), (b - k) / np.linalg.norm(b - k)
+    turn = np.arccos(np.clip(u1 @ u2, -1.0, 1.0))
+    reach = radius * np.tan(turn / 2.0)  # from the corner to each tangent point
+    t1, t2 = k - reach * u1, k + reach * u2
+    centre = t1 + radius * np.array([-u1[1], u1[0]])  # above the underside, into the roof
+    start, stop = (np.arctan2(*(t - centre)[::-1]) for t in (t1, t2))
+    arc = [centre + radius * np.array([np.cos(th), np.sin(th)]) for th in np.linspace(start, stop, segments + 1)]
+    slabs = [_ceiling_slab(names[0], a[0], a[1], t1[0], t1[1], y, width, thickness, **kw)]
+    slabs += [_ceiling_slab(f"{names[1]}_{i}", p[0], p[1], q[0], q[1], y, width, thickness, **kw)
+              for i, (p, q) in enumerate(zip(arc[:-1], arc[1:]))]
+    slabs.append(_ceiling_slab(names[2], t2[0], t2[1], b[0], b[1], y, width, thickness, **kw))
+    return slabs, float(t2[0])
+
+
+AIR_VENT_BEND_RADIUS = 1.2
+"""Radius of the arc rounding the vent's roof where the inlet funnel meets the ramp's roof: a
+smooth bend over the floor's change from flat to ramp, 0.3-0.45 m to either side of it, where
+the two slabs met in a sharp edge pointing down at the robot."""
+AIR_VENT_RAMP_ANGLE = 15.0
+"""Degrees the duct's floor climbs at, from its inlet to its outlet: 0.67 m up over 2.5 m at
+``d`` = 0 to 1.07 m over 4 m at ``d`` = 1, then dropped back down at the ledge. (Until
+2026-10-18: 0.15-0.25 m over 1.5-3 m, 5-6 degrees.)"""
+AIR_VENT_LENGTH = (2.5, 4.0)
+"""The ramped duct's length at ``d`` = 0 and 1, metres."""
+AIR_VENT_GLASS_RGBA = (0.75, 0.9, 1.0, 0.12)
+"""The right-hand wall: see-through, so a side camera watches the crawl. It still collides."""
+
+
+AIR_VENT_GRILLE_TRIGGER = 1.0
+"""How near the outlet (metres, in the plane) the robot comes before its grille swings open."""
+AIR_VENT_LEDGE = 2.5
+"""Flat metres at the outlet's height before the drop back to the inlet's level: room to get up
+off hands and knees (on all fours the robot is ~1 m from hands to knees, so 1 m, until
+2026-10-18, put its hands at the drop with its knees still at the outlet), over the
+``AirLiftActor``'s updraft."""
+AIR_VENT_WIDTH = 0.88
+"""The duct's width inside, from its inlet to its outlet and at every level: barely the robot's.
+Standing with its arms out it is 0.78 m across (shoulders at +-0.17 m), running 0.56 m. (Until
+2026-10-18 the duct filled the 2.4 m floor, then narrowed from 0.88 m to 0.8 m with ``d``.)"""
+AIR_VENT_TOP = (0.0, 2.0)
+"""Metres of flat duct at the top of the ramp, before the outlet, at ``d`` = 0 and 1: the level
+lengthens the crawl without raising the drop at the ledge (a longer 15-degree ramp would)."""
+AIR_VENT_LIFT_SHARE = (0.5, 0.8)
+"""The updraft's strongest push as a share of the robot's weight at ``d`` = 0 and 1: more help
+after a longer duct, never enough to float it."""
+
+
+def _frame_quat(across, out) -> tuple[float, float, float, float]:
+    """(w, x, y, z) of the frame whose local x is ``across``, local z ``out`` (both unit and
+    perpendicular) and local y their completion."""
+    across, out = np.asarray(across, dtype=float), np.asarray(out, dtype=float)
+    m = np.column_stack([across, np.cross(out, across), out])
+    w = np.sqrt(max(0.0, 1.0 + np.trace(m))) / 2.0
+    if w > 1e-6:
+        return (w, (m[2, 1] - m[1, 2]) / (4 * w), (m[0, 2] - m[2, 0]) / (4 * w), (m[1, 0] - m[0, 1]) / (4 * w))
+    i = int(np.argmax(np.diag(m)))
+    j, k = (i + 1) % 3, (i + 2) % 3
+    r = np.sqrt(max(0.0, 1.0 + m[i, i] - m[j, j] - m[k, k]))
+    q = np.zeros(4)
+    q[1 + i] = r / 2.0
+    q[0] = (m[k, j] - m[j, k]) / (2 * r)
+    q[1 + j] = (m[j, i] + m[i, j]) / (2 * r)
+    q[1 + k] = (m[k, i] + m[i, k]) / (2 * r)
+    return tuple(q)
+
+
+def _vent_cover(name: str, hinge, across, out, width: float, height: float) -> list[Box]:
+    """A louvred grille cover swung open on its hinge: ``hinge`` is the hinge line's middle,
+    ``across`` its direction and ``out`` the direction from it to the cover's free edge (unit,
+    perpendicular). Decoration only."""
+    deco = dict(material="DuctMetal", visual=True)
+    hinge, across, out = (np.asarray(v, dtype=float) for v in (hinge, across, out))
+    frame = _frame_quat(across, out)
+    tilt = np.deg2rad(40.0)  # the louvres, turned about their length
+    slat = _frame_quat(across, np.cos(tilt) * out - np.sin(tilt) * np.cross(out, across))
+    bar = 0.04
+
+    def at(u, v):
+        return tuple(hinge + u * across + v * out)
+
+    boxes = [
+        Box(f"{name}_rail_{i}", at(0.0, v), (width / 2.0, bar / 2.0, bar), quat=frame, **deco)
+        for i, v in enumerate((bar, height - bar))
+    ] + [
+        Box(f"{name}_stile_{i}", at(u, height / 2.0), (bar, bar / 2.0, height / 2.0), quat=frame, **deco)
+        for i, u in enumerate((bar - width / 2.0, width / 2.0 - bar))
+    ]
+    slats = max(int(round(height / 0.13)), 3)
+    for i in range(slats):
+        v = 2.0 * bar + (i + 0.5) * (height - 4.0 * bar) / slats
+        boxes.append(Box(f"{name}_slat_{i}", at(0.0, v), (width / 2.0 - 2.0 * bar, 0.005, 0.045),
+                         quat=slat, **deco))
+    for i, u in enumerate((-0.3 * width, 0.3 * width)):  # hinge knuckles
+        boxes.append(segment(f"{name}_knuckle_{i}", at(u - 0.07, 0.0), at(u + 0.07, 0.0), 0.025,
+                             shape="cylinder", material=None, rgba=(0.35, 0.36, 0.38, 1.0), visual=True))
+    return boxes
 
 
 def mod_air_vent(rng, d, c: Cursor) -> ModuleOutput:
-    """A low duct to crawl up through on hands and knees, then stand up and walk on.
+    """A narrow duct to crawl up through on hands and knees, then stand up, step off and walk on.
 
-    A sloped roof funnels down from 1.45 m (a tunnel's height) to the vent's clearance over 1 m.
-    From there the floor ramps up ``AIR_VENT_EXIT_RISE`` over the duct's ``length`` to the exit,
-    the roof following it at the same height above the floor, and the duct opens where the ramp
-    ends. The run-out after it is 0.6 m longer than ``EXIT_RUNOUT``, for standing up from a
-    crawl (procedural_0.0.5 fell 0.3-1.5 m past tunnel roofs standing up from a crouch). Walls
-    at the floor's edges, standing on the ramp, close the duct's sides.
+    The duct is ``AIR_VENT_WIDTH`` inside, barely the robot's width, and opens in a wall across
+    the floor, so the only way on is through it. A sloped roof funnels down from 1.45 m (a
+    tunnel's height) to the vent's clearance over 1 m, rounding off (``AIR_VENT_BEND_RADIUS``)
+    into the ramp's roof over the floor's change from flat to ramp. From there the floor ramps up
+    ``AIR_VENT_RAMP_ANGLE`` over the duct's ``AIR_VENT_LENGTH``, then runs flat for ``AIR_VENT_TOP``
+    (longer with the level) to the outlet, the roof following it at the
+    same height above the floor, and the outlet opens in a plate across the duct's end. Outside,
+    a ``AIR_VENT_LEDGE`` flat ledge at the outlet's height is room to stand up from the crawl
+    (procedural_0.0.5 fell 0.3-1.5 m past tunnel roofs standing up from a crouch), then it drops
+    the ramp's rise back to the inlet's level onto an ``EXIT_RUNOUT`` landing, so the module
+    ends where it began. Its walls and the walls across the floor are not ``Box.scanned``: the
+    scans read through them to the floor, so the narrow duct reads like open floor under a roof
+    and the robot feels its way by contact (they read 1-1.7 m tall otherwise, far past anything
+    the scan was trained on).
+
+    It looks like a film's air duct: galvanised panels (``DuctMetal``) with a seam flange every
+    ~0.6 m, door frames round the inlet and the outlet, the outlet's louvred grille cover, which
+    swings up on its top hinge as the robot comes within ``AIR_VENT_GRILLE_TRIGGER`` of it
+    (``GrilleActor``), a grate in the ledge for the updraft that lifts the robot off its knees
+    (``AirLiftActor``), and glass right-hand walls in a metal frame for watching the
+    crawl from the side. The cover, flanges, rims and frames are decoration; the glass collides
+    like the metal does.
     """
-    clearance = _lerp(*AIR_VENT_CLEARANCE, d)
-    rise = _lerp(*AIR_VENT_EXIT_RISE, d)
-    length = _lerp(1.5, 3.0, d)
-    run_in, funnel_in, roof = 1.2, 1.0, 0.15
+    clearance = AIR_VENT_CLEARANCE
+    length = _lerp(*AIR_VENT_LENGTH, d)
+    rise = length * np.tan(np.deg2rad(AIR_VENT_RAMP_ANGLE))
+    run_in, funnel_in, roof, mouth = 1.2, 1.0, 0.15, 1.45
     xa = c.x + run_in  # the inlet funnel starts
     xb = xa + funnel_in  # the inlet ends, the ramp and its roof start
-    xc = xb + length  # the ramp ends, the duct opens
-    end = xc + EXIT_RUNOUT + 0.6
-    wall_t = 0.12
-    metal = dict(material="Metal")
-    top = c.z + rise  # the exit's floor
+    xc = xb + length  # the ramp ends
+    xd = xc + _lerp(*AIR_VENT_TOP, d)  # the flat duct at the ramp's top ends, the duct opens
+    upper = xd - xc > 1e-6  # that flat duct is there (not at d = 0)
+    ledge = xd + AIR_VENT_LEDGE  # the ledge's edge, where the floor drops back to the inlet's level
+    end = ledge + EXIT_RUNOUT
+    wall_t, plate_t = 0.12, 0.06
+    metal = dict(material="DuctMetal")
+    glass = dict(material=None, rgba=AIR_VENT_GLASS_RGBA)
+    top = c.z + rise  # the outlet's floor
     angle = np.degrees(np.arctan2(rise, length))
+    half = DEFAULT_WIDTH / 2.0
+    width = AIR_VENT_WIDTH
+    inner = width / 2.0
+    outer = inner + wall_t  # the duct's outside, half across
     boxes = [
         _platform(f"vent_run_{c.index}", c.x, xb, c.y, c.z, DEFAULT_WIDTH),
         _slope(f"vent_ramp_{c.index}", xb, c.z, length, angle, c.y, DEFAULT_WIDTH),
-        _platform(f"vent_exit_{c.index}", xc, end, c.y, top, DEFAULT_WIDTH, thickness=rise + PLATFORM_THICKNESS),
-        _ceiling_slab(f"vent_in_{c.index}", xa, c.z + 1.45, xb, c.z + clearance, c.y, DEFAULT_WIDTH, roof, **metal),
-        _ceiling_slab(f"vent_roof_{c.index}", xb, c.z + clearance, xc, top + clearance, c.y, DEFAULT_WIDTH, roof, **metal),
+        _platform(f"vent_exit_{c.index}", xd, ledge, c.y, top, DEFAULT_WIDTH, thickness=rise + PLATFORM_THICKNESS),
+        _platform(f"vent_land_{c.index}", ledge, end, c.y, c.z, DEFAULT_WIDTH),
+        # Over the inlet, between its walls, up to the wall across the floor's top.
+        Box(f"vent_lintel_{c.index}", (xa - plate_t / 2.0, c.y, c.z + (mouth + 1.7) / 2.0),
+            (plate_t / 2.0, outer, (1.7 - mouth) / 2.0), scanned=False, **metal),
     ]
+    roofs, bend_end = _rounded_ceiling(
+        (f"vent_in_{c.index}", f"vent_bend_{c.index}", f"vent_roof_{c.index}"),
+        (xa, c.z + mouth), (xb, c.z + clearance), (xc, top + clearance), c.y, 2 * inner, roof,
+        AIR_VENT_BEND_RADIUS, **metal,
+    )
+    boxes += roofs
+    if upper:
+        boxes += [
+            _platform(f"vent_upper_{c.index}", xc, xd, c.y, top, DEFAULT_WIDTH, thickness=rise + PLATFORM_THICKNESS),
+            _ceiling_slab(f"vent_upper_roof_{c.index}", xc, top + clearance, xd, top + clearance, c.y,
+                          2 * inner, roof, **metal),
+        ]
     for side, sign in (("l", 1), ("r", -1)):
-        y = c.y + sign * (DEFAULT_WIDTH - wall_t) / 2.0  # on the floor's edges, like tunnel pillars
-        boxes.append(_ceiling_slab(
-            f"vent_wall_{c.index}_{side}", xb, c.z, xc, top, y, wall_t, clearance, ceiling=False, **metal,
+        y = c.y + sign * (inner + wall_t / 2.0)
+        look = metal if side == "l" else glass
+        boxes.append(Box(  # along the funnel and the bend, as tall as its mouth and roof
+            f"vent_cheek_{c.index}_{side}", ((xa + bend_end) / 2.0, y, c.z + (mouth + roof) / 2.0),
+            ((bend_end - xa) / 2.0, wall_t / 2.0, (mouth + roof) / 2.0), scanned=False, **look,
         ))
-        boxes.append(Box(  # posts under the inlet funnel's open end
-            f"vent_post_{c.index}_in_{side}", (xa, y, c.z + 1.45 / 2.0),
-            (wall_t / 2.0, wall_t / 2.0, 1.45 / 2.0), **metal,
+        boxes.append(_ceiling_slab(  # along the ramp, flush with its roof's top
+            f"vent_wall_{c.index}_{side}", xb, c.z, xc, top, y, wall_t, clearance + roof, ceiling=False,
+            scanned=False, **look,
         ))
-    waypoints = [(xa - 0.2, c.y, c.z), ((xb + xc) / 2.0, c.y, c.z + rise / 2.0), (xc, c.y, top), (end, c.y, top)]
-    c.x, c.z = end, top
-    return ModuleOutput(boxes, waypoints)
+        if upper:
+            boxes.append(Box(  # along the flat duct at the top
+                f"vent_upper_wall_{c.index}_{side}", ((xc + xd) / 2.0, y, top + (clearance + roof) / 2.0),
+                ((xd - xc) / 2.0, wall_t / 2.0, (clearance + roof) / 2.0), scanned=False, **look,
+            ))
+        across = c.y + sign * (outer + half) / 2.0  # from the duct's side out to the floor's edge
+        boxes.append(Box(  # the wall the inlet opens in
+            f"vent_face_{c.index}_{side}", (xa - plate_t / 2.0, across, c.z + 0.85),
+            (plate_t / 2.0, (half - outer) / 2.0, 0.85), scanned=False, **metal,
+        ))
+        boxes.append(Box(  # the plate the outlet opens in
+            f"vent_end_{c.index}_{side}", (xd - plate_t / 2.0, across, top + (clearance + roof) / 2.0 - 0.05),
+            (plate_t / 2.0, (half - outer) / 2.0, (clearance + roof) / 2.0 + 0.05), scanned=False, **metal,
+        ))
+
+    deco = dict(material="DuctMetal", visual=True)
+    glass_y = c.y - outer - 0.02
+    for i, z in enumerate((0.0, clearance + roof)):  # the glass's frame, along its foot and its top
+        boxes.append(segment(f"vent_glass_frame_{c.index}_{i}", (xa, glass_y, c.z + (z if i == 0 else mouth + roof)),
+                             (bend_end, glass_y, c.z + (z if i == 0 else mouth + roof)), 0.04, shape="box", **deco))
+        boxes.append(segment(f"vent_glass_frame_{c.index}_{i}_ramp", (xb, glass_y, c.z + z), (xc, glass_y, top + z),
+                             0.04, shape="box", **deco))
+        if upper:
+            boxes.append(segment(f"vent_glass_frame_{c.index}_{i}_upper", (xc, glass_y, top + z),
+                                 (xd, glass_y, top + z), 0.04, shape="box", **deco))
+    seams = max(int(round((xd - bend_end) / 0.6)), 1)
+    for i in range(seams + 1):  # a flange round the duct at every panel seam, past the bend
+        x = bend_end + (xd - bend_end) * i / seams
+        on_ramp = x < xc - 1e-9
+        floor = c.z + rise * min(1.0, (x - xb) / length)  # the ramp's surface there, or the top's
+        boxes.append(Box(f"vent_flange_{c.index}_{i}_top", (x, c.y, floor + clearance + roof + 0.02),
+                         (0.03, outer + 0.04, 0.03), euler=(0.0, -angle if on_ramp else 0.0, 0.0), **deco))
+        for side, sign in (("l", 1), ("r", -1)):
+            boxes.append(Box(f"vent_flange_{c.index}_{i}_{side}",
+                             (x, c.y + sign * (outer + 0.02), floor + (clearance + roof) / 2.0),
+                             (0.03, 0.03, (clearance + roof) / 2.0 + 0.03), **deco))
+    rim, depth = 0.07, 0.05  # half the frame's face width and depth
+    for name, x, floor, height in (("in", xa - plate_t - depth, c.z, mouth), ("out", xd + depth, top, clearance)):
+        for side, sign in (("l", 1), ("r", -1)):  # a door frame round each opening, flush with its edges
+            boxes.append(Box(f"vent_rim_{c.index}_{name}_{side}", (x, c.y + sign * (inner + rim), floor + (height + 2 * rim) / 2.0),
+                             (depth, rim, (height + 2 * rim) / 2.0), **deco))
+        boxes.append(Box(f"vent_rim_{c.index}_{name}_top", (x, c.y, floor + height + rim),
+                         (depth, inner + 2 * rim, rim), **deco))
+    # The outlet's grille, closed at the start, swings up on its top hinge as the robot comes
+    # within 1 m, to 10 degrees past upright: headroom to stand up right outside. The upward scan
+    # sees it (an invisible ray-only panel, a ceiling to the ground scan, which reads through it),
+    # so its foot, at the duct's height, reads as the vent's roof going on a little further.
+    cover_width = width + 0.12
+    hinge = (xd + 2 * depth + 0.03, c.y, top + clearance)
+    grille = f"vent_grille_{c.index}"
+    panel = Box(f"{grille}_ray", (0.0, 0.0, -clearance / 2.0), (0.01, cover_width / 2.0, clearance / 2.0),
+                material=None, rgba=(0.0, 0.0, 0.0, 0.0), ceiling=True, contype=0, conaffinity=0)
+    bodies = [TerrainBody(grille, hinge, [panel] + _vent_cover(
+        f"vent_cover_{c.index}", (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0), cover_width, clearance,
+    ), mocap=True)]
+    # An updraft over the ledge, through a grate in its floor, helps the robot up off its knees.
+    grate_x0, grate_x1, grate_half = xd + 0.15, ledge - 0.3, inner + 0.1
+    actors = [GrilleActor((xa, end), grille, (xd, c.y), open_angle=170.0, trigger=AIR_VENT_GRILLE_TRIGGER),
+              AirLiftActor((xd, ledge), top, share=_lerp(*AIR_VENT_LIFT_SHARE, d),
+                           grate=(grate_x0, grate_x1, c.y, grate_half))]
+    boxes.append(Box(f"vent_grate_{c.index}", ((grate_x0 + grate_x1) / 2.0, c.y, top + 0.005),
+                     ((grate_x1 - grate_x0) / 2.0, grate_half, 0.005), material=None,
+                     rgba=(0.12, 0.13, 0.15, 1.0), visual=True))
+    for i, x in enumerate(np.arange(grate_x0 + 0.06, grate_x1 - 0.03, 0.09)):  # its bars, across the route
+        boxes.append(Box(f"vent_grate_{c.index}_bar_{i}", (x, c.y, top + 0.012), (0.015, grate_half, 0.006),
+                         **deco))
+    waypoints = [(xa - 0.2, c.y, c.z), ((xb + xc) / 2.0, c.y, c.z + rise / 2.0), (xc, c.y, top)]
+    if xd - xc > 0.3:
+        waypoints.append((xd, c.y, top))  # the outlet, past the flat duct at the top
+    waypoints.append((end, c.y, c.z))
+    c.x = end
+    return ModuleOutput(boxes, waypoints, bodies=bodies, actors=actors, exit_flat=EXIT_RUNOUT)
 
 
 MODULES: dict[str, Callable[..., ModuleOutput]] = {
@@ -1084,10 +1319,10 @@ MODULES: dict[str, Callable[..., ModuleOutput]] = {
     "air_vent": mod_air_vent,
 }
 
-EXPERIMENTAL_SKILLS = ("air_vent", "trampoline")
+EXPERIMENTAL_SKILLS = ("trampoline",)
 INTRODUCED_SKILLS = (
     "water_tank", "icy_slide", "spinning_barrel", "wind_turbine", "crumbling_bridge",
-    "sliding_elevator", "seesaw", "tilt_passage", "ball_balance",
+    "sliding_elevator", "seesaw", "tilt_passage", "ball_balance", "air_vent",
 )
 """Experimental until 2026-10-17, now in the default mix (Procedural trains them at weight 0.3)."""
 """Modules courses only get when asked for by name in ``skills``, not by default."""
@@ -1142,6 +1377,7 @@ def make_parkour(
     cursor.x = start_pad_length
     waypoints: list[tuple[float, float, float]] = [(start_pad_length, 0.0, 0.0)]
     boosts: list[float] = [0.0]
+    exit_flats: list[float] = [start_pad_length]  # the start pad, flat from the spawn point
     owners: list[int] = [0]  # the start pad's
     kinds: list[str] = ["pad"]
     water: list[WaterVolume] = []
@@ -1165,6 +1401,7 @@ def make_parkour(
         boxes.extend(out.boxes)
         waypoints.extend(out.waypoints)
         boosts.extend([out.speed_boost] * len(out.waypoints))
+        exit_flats.extend([0.0] * (len(out.waypoints) - 1) + [out.exit_flat])
         owners.extend([len(module_names)] * len(out.waypoints))
         water.extend(out.water)
         bodies.extend(out.bodies)
@@ -1176,6 +1413,7 @@ def make_parkour(
     )
     waypoints.append((cursor.x + 2.0, cursor.y, cursor.z))
     boosts.append(0.0)
+    exit_flats.append(0.0)
     owners.append(-1)  # the finish pad's
 
     return TerrainSpec(
@@ -1186,10 +1424,15 @@ def make_parkour(
         actors=actors,
         waypoints=np.asarray(waypoints, dtype=np.float64),
         waypoint_speed_boost=np.asarray(boosts, dtype=np.float64),
+        waypoint_exit_flat=np.asarray(exit_flats, dtype=np.float64),
         waypoint_modules=np.asarray(owners, dtype=np.int64),
         spawn_pos=(0.0, 0.0, 0.0),
         add_ground_plane=True,
-        ground_plane_z=-pit_depth,
+        # pit_depth below the course's lowest point, not its start: stairs down, gap drops and
+        # slides add up, and with the ground fixed at -pit_depth 12% of full-difficulty courses
+        # went below -2 m and 0.8% into the ground (to -5.7 m), where a robot falling short could
+        # land and walk on, too shallow for fell_off_course (1 m under the lowest waypoint).
+        ground_plane_z=float(np.min(np.asarray(waypoints, dtype=np.float64)[:, 2])) - pit_depth,
         resolve_waypoint_z=False,
         difficulty=difficulty,
         modules=module_names,

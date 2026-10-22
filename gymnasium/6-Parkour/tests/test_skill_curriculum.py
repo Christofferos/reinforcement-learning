@@ -21,6 +21,8 @@ from g1_parkour.terrain.parkour import TUNNEL_POST_LENGTH, TUNNEL_POST_WIDTH, ma
 
 def skill_env(skills=("hurdle", "climb"), num_modules=4, **terrain) -> ParkourEnv:
     cfg = tasks.parkour_cfg()
+    cfg.skill_speed_factor = {}  # skill levels only; the pace has its own tests
+    cfg.skill_speed_curriculum = False  # and so do the skills' speed levels (tests/test_speed.py)
     cfg.terrain.params = {"num_modules": num_modules, "skills": skills}
     for key, value in terrain.items():
         setattr(cfg.terrain, key, value)
@@ -33,6 +35,9 @@ def test_procedural_uses_per_skill_levels_starting_at_the_task_level():
     env = ParkourEnv(cfg)
     try:
         state = env.curriculum_state()
+        assert state.pop("pace") == cfg.pace  # the speed curriculum's level travels with the skills'
+        speeds = {k[len("speed:"):] for k in list(state) if k.startswith("speed:") and state.pop(k)}
+        assert speeds == (set(cfg.skill_speed_cap) | set(cfg.skill_speed_factor)) & set(cfg.terrain.params["skill_weights"])
         assert set(state) == set(cfg.terrain.params["skill_weights"])
         assert set(state.values()) == {cfg.terrain.difficulty}
     finally:
@@ -45,7 +50,9 @@ def test_every_module_is_built_at_its_skills_level_along_the_whole_course():
     hurdles = [b for b in course.boxes if b.name.startswith("hurdle_") and not b.name.startswith("hurdle_run")]
     climbs = [b for b in course.boxes if b.name.startswith("climb_")]
     assert hurdles and climbs
-    assert all(2 * b.size[2] == pytest.approx(0.5) for b in hurdles)  # 0.2 + 0.3 d², d = 1, first to last
+    from g1_parkour.terrain.parkour import HURDLE_HEIGHT
+
+    assert all(2 * b.size[2] == pytest.approx(HURDLE_HEIGHT[1]) for b in hurdles)  # d = 1, first to last
     # Waypoints belong to their module: 0 the start pad, then each module in turn, -1 the finish.
     owners = course.waypoint_modules
     assert owners[0] == 0 and owners[-1] == -1 and len(owners) == len(course.waypoints)
@@ -62,7 +69,7 @@ def test_a_module_is_passed_at_its_last_waypoint_and_failed_where_the_episode_en
             env.data.qpos[0:2] = env._waypoints[env._target_index][:2]
             mujoco.mj_forward(env.model, env.data)
             env._advance_waypoint()
-        assert env._module_results == [(env.terrain.modules[1], True, "level")]
+        assert env._module_results == [(env.terrain.modules[1], True, "level", None)]
         info = env._info({}, "bad_height")
         assert info["module_results"] == [(env.terrain.modules[1], True), (env.terrain.modules[2], False)]
         assert "module_results" not in env._info({}, "bad_height")  # counted once per episode
@@ -75,15 +82,15 @@ def test_skills_move_one_step_on_their_own_windows():
     try:
         env.reset(seed=0)
         assert (env.cfg.terrain.skill_promote_rate, env.cfg.terrain.skill_demote_rate) == (0.75, 0.5)
-        level = [("hurdle", True, "level")] * 3 + [("hurdle", False, "level")]  # 75%: promotes
-        env._module_results = level + [("climb", False, "level")] * 3 + [("climb", True, "level")]
+        level = [("hurdle", True, "level", None)] * 3 + [("hurdle", False, "level", None)]  # 75%: promotes
+        env._module_results = level + [("climb", False, "level", None)] * 3 + [("climb", True, "level", None)]
         env._update_curriculum(0.0)
         assert env.curriculum_state() == {"hurdle": 0.55, "climb": 0.45}
         assert not env._skill_results["hurdle"] and not env._skill_results["climb"]
         # 2 of 4 passed (50%) sits between the demote and promote rates: the level holds. Review
         # and preview modules do not count at all, passed or failed.
-        env._module_results = [("hurdle", True, "level"), ("hurdle", False, "level")] * 2 + [
-            ("hurdle", False, "preview")] * 4 + [("hurdle", True, "review")] * 4
+        env._module_results = [("hurdle", True, "level", None), ("hurdle", False, "level", None)] * 2 + [
+            ("hurdle", False, "preview", None)] * 4 + [("hurdle", True, "review", None)] * 4
         env._update_curriculum(0.0)
         assert env.curriculum_state()["hurdle"] == 0.55 and len(env._skill_results["hurdle"]) == 4
         assert env._difficulty == pytest.approx(0.5)
@@ -130,7 +137,8 @@ def test_checkpoints_save_and_restore_per_skill_levels(tmp_path):
         checkpoint = tmp_path / "checkpoint_100_steps.zip"
         train.state_path(checkpoint).write_text(json.dumps({"num_timesteps": 100, "difficulties": [0.7, 0.75]}))
         assert train.restore_difficulties(venv, checkpoint, num_envs=2) == [0.7, 0.75]
-        assert set(real[0].curriculum_state().values()) == {0.7} and set(real[1].curriculum_state().values()) == {0.75}
+        skills = lambda env: {k: v for k, v in env.curriculum_state().items() if k != "pace" and not k.startswith("speed:")}
+        assert set(skills(real[0]).values()) == {0.7} and set(skills(real[1]).values()) == {0.75}
         real[0].set_difficulty({"hurdle": 0.55})
         callback = train.ProgressCallback(tmp_path, None, eval_every=1000)
         callback.model = SimpleNamespace(num_timesteps=200, get_env=lambda: venv)
@@ -156,14 +164,15 @@ def test_play_uses_each_skills_saved_level_and_the_task_level_for_new_skills(tmp
     assert play.configure_difficulty(cfg, None, str(checkpoint)) == "saved with final.zip"
     env = ParkourEnv(cfg)
     try:
-        assert env.curriculum_state() == {"hurdle": 0.35, "climb": 0.6, "water_tank": cfg.terrain.difficulty}
+        levels = {k: v for k, v in env.curriculum_state().items() if not k.startswith("speed:")}
+        assert levels == {"hurdle": 0.35, "climb": 0.6, "water_tank": cfg.terrain.difficulty, "pace": cfg.pace}
     finally:
         env.close()
     cfg = tasks.parkour_cfg()
     assert play.configure_difficulty(cfg, 0.9, str(checkpoint)) == "--difficulty"
     env = ParkourEnv(cfg)
     try:
-        assert set(env.curriculum_state().values()) == {0.9}
+        assert {v for k, v in env.curriculum_state().items() if k != "pace" and not k.startswith("speed:")} == {0.9}
     finally:
         env.close()
 
@@ -304,9 +313,12 @@ def test_training_courses_mix_review_and_preview_modules_around_the_levels():
     assert kinds["preview"] / 400 == pytest.approx(0.1, abs=0.04)
     hurdles = [b for b in course.boxes if b.name.startswith("hurdle_") and not b.name.startswith("hurdle_run")]
     heights = {round(2 * b.size[2], 4) for b in hurdles}
-    level_height = round(0.2 + 0.3 * 0.6 ** 2, 4)
+    from g1_parkour.terrain.parkour import HURDLE_HEIGHT
+
+    height = lambda d: round(HURDLE_HEIGHT[0] + (HURDLE_HEIGHT[1] - HURDLE_HEIGHT[0]) * d ** 2, 4)  # noqa: E731
+    level_height = height(0.6)
     assert level_height in heights
-    assert min(heights) < level_height < max(heights) <= round(0.2 + 0.3 * 0.7 ** 2, 4) + 1e-9
+    assert min(heights) < level_height < max(heights) <= height(0.7) + 1e-9
     # Without the shares no draw is made, so a course is exactly as before.
     plain = make_parkour(np.random.default_rng(0), num_modules=8, skills=tuple(levels), skill_difficulty=levels)
     again = make_parkour(np.random.default_rng(0), num_modules=8, skills=tuple(levels), skill_difficulty=levels,
@@ -445,15 +457,19 @@ def test_playback_courses_can_draw_every_module():
     cfg = tasks.parkour_cfg()
     play.configure_difficulty(cfg, 0.5, None)
     assert "all" in play.configure_skills(cfg, None, training_mix=False)
+    named = tasks.parkour_cfg()
+    play.configure_skills(named, ["trampoline"], training_mix=False)  # still playable by name
+    assert named.terrain.params["skills"] == ("trampoline",)
     env = ParkourEnv(cfg)
     try:
         seen = Counter()
         for seed in range(60):
             env.reset(seed=seed)
             seen.update(env.terrain.modules[1:])
-        assert set(seen) == set(MODULES)  # experimental modules included
-        assert set(EXPERIMENTAL_SKILLS) <= set(env.curriculum_state())
-        assert set(env.curriculum_state().values()) == {0.5}
+        assert set(seen) == set(MODULES) - set(play.LEFT_OUT) and "trampoline" in play.LEFT_OUT
+        state = {k: v for k, v in env.curriculum_state().items() if not k.startswith("speed:")}
+        assert set(EXPERIMENTAL_SKILLS) - set(play.LEFT_OUT) <= set(state) and state.pop("pace") == cfg.pace
+        assert set(state.values()) == {0.5}
     finally:
         env.close()
     mix = tasks.parkour_cfg()
@@ -479,3 +495,10 @@ def test_equal_mix_is_for_playback_only():
     assert set(skills) == set(base) and set(cfg.terrain.params["skill_weights"].values()) == {1.0}
     assert tasks.parkour_cfg().terrain.params["skill_weights"] == base  # training's own mix is untouched
     assert tasks.equal_module_mix(tasks.flat_cfg()) == ()
+
+
+def test_each_playback_session_starts_from_its_own_seed_unless_one_is_given():
+    from scripts import play
+
+    assert play.session_seed(7) == 7  # --seed replays a session
+    assert len({play.session_seed(None) for _ in range(20)}) > 1  # otherwise every session differs

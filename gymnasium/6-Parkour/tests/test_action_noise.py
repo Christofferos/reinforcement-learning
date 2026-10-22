@@ -19,7 +19,10 @@ from g1_parkour.symmetric_ppo import NoiseScaledRolloutBuffer, SymmetricPPO  # n
 
 def test_the_environment_reports_the_noise_scale_of_the_module_ahead():
     cfg = tasks.parkour_cfg()
-    assert cfg.terrain.skill_action_noise == {"stepping_stones": 0.6}
+    assert cfg.terrain.skill_action_noise == {
+        **dict.fromkeys(("hurdle", "climb", "stairs_up", "crumbling_bridge"), 0.6),
+        "stepping_stones": 0.8, "run": 1.2, "lateral_shift": 1.2,
+    }
     cfg.terrain.params = {"num_modules": 4, "skills": ("run", "stepping_stones")}
     cfg.terrain.curriculum = False
     env = ParkourEnv(cfg)
@@ -29,7 +32,7 @@ def test_the_environment_reports_the_noise_scale_of_the_module_ahead():
         assert "stepping_stones" in modules and "run" in modules
         for index, owner in enumerate(owners):
             env._target_index = index
-            expected = 0.6 if owner > 0 and modules[owner] == "stepping_stones" else 1.0
+            expected = cfg.terrain.skill_action_noise.get(modules[owner], 1.0) if owner > 0 else 1.0
             assert env._info({})["action_noise_scale"] == expected  # 1 on the start pad and the finish
     finally:
         env.close()

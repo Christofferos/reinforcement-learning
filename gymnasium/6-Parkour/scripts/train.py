@@ -108,11 +108,77 @@ def adopt_constant_inputs(model, normalizer, threshold: float = 1e-4) -> list[in
     rms.var[indices] = 1.0
     import torch as th
 
-    extractor = model.policy.mlp_extractor
     with th.no_grad():
-        for net in (extractor.policy_net, extractor.value_net):
-            net[0].weight[:, indices] = 0.0
+        for layer in _first_layers(model):
+            layer.weight[:, indices] = 0.0
     return indices.tolist()
+
+
+def _first_layers(model):
+    """The actor's and critic's first linear layers, which read the normalised observation."""
+    extractor = model.policy.mlp_extractor
+    return extractor.policy_net[0], extractor.value_net[0]
+
+
+SPEED_INPUT_STD = {"base_lin_vel": (1.5, 0.75, 0.75), "speed_command": (1.3,)}
+"""Smallest normaliser std for the inputs the speed curriculum takes far out (``widen_inputs``):
+procedural_0.0.8's forward velocity had std 0.50 and its speed command 0.54, so 5 m/s would read
+8.1 and 7.0 std (lateral and vertical velocity at 3 m/s ~7), where extreme inputs saturate the
+first layer (the beam's -7 std did 30%) and the +-10 clip is close. At these stds 5 m/s reads
+2.7 and 2.9."""
+
+
+def widen_inputs(model, normalizer, slices: dict, minimum_std: dict = SPEED_INPUT_STD) -> list[tuple[int, float, float]]:
+    """Widen the normaliser's std for named inputs to at least ``minimum_std``, without changing
+    the policy: each input's first-layer weights grow by the same factor its std does, so every
+    unclipped observation gives the actor and critic exactly the same values. Returns
+    (index, old std, new std) for each input widened; already wide enough is left alone, so it
+    can run on every resume. The mean is kept, so no bias moves."""
+    import torch as th
+
+    rms = normalizer.obs_rms
+    eps = normalizer.epsilon
+    widened = []
+    for name, stds in minimum_std.items():
+        if name not in slices:
+            continue
+        for index, minimum in zip(range(slices[name].start, slices[name].stop), stds):
+            old = float(np.sqrt(rms.var[index] + eps))
+            if old >= minimum:
+                continue
+            rms.var[index] = minimum ** 2 - eps
+            with th.no_grad():
+                for layer in _first_layers(model):
+                    layer.weight[:, index] *= minimum / old
+            widened.append((index, old, minimum))
+    return widened
+
+
+def ignore_interrupts(env):
+    """Make the process ``env`` is created in ignore Ctrl+C (SIGINT), and return ``env``.
+
+    Used as SubprocVecEnv's wrapper, so it runs in each worker: Ctrl+C reaches every process the
+    terminal started, and the workers used to die at once, so the main process could no longer
+    ask them for their curriculum levels and ``interrupted.zip`` had no ``.state.json``
+    (procedural_0.0.5 and 0.0.8). Now only the main process handles it and saves everything.
+    """
+    import signal
+
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    return env
+
+
+def finish_pending_step(env) -> None:
+    """Collect a step the workers are still answering, so the next command gets its own reply.
+
+    Ctrl+C lands while the main process waits for a step's results; the workers (which ignore it)
+    still send them, and an env_method sent next would read those instead of its own answer and
+    hang. Walks VecNormalize-style wrappers down to the SubprocVecEnv."""
+    while env is not None:
+        if getattr(env, "waiting", False):
+            env.step_wait()
+            return
+        env = getattr(env, "venv", None)
 
 
 def checkpoint_task(checkpoint) -> str | None:
@@ -225,7 +291,7 @@ class ProgressCallback(BaseCallback):
             return
         for key in ("course_completion", "difficulty", "is_success"):
             self.logger.record(f"progress/{key}", float(np.mean([info[key] for info in self.episodes])))
-        for key in ("avg_speed", "avg_height"):
+        for key in ("avg_speed", "avg_height", "pace", "speed_covered"):
             values = [info[key] for info in self.episodes if key in info]
             if values:
                 self.logger.record(f"progress/{key}", float(np.mean(values)))
@@ -244,6 +310,18 @@ class ProgressCallback(BaseCallback):
                 shares[skill] = shares.get(skill, 0) + 1
         for skill, values in levels.items():
             self.logger.record(f"skill_difficulty/{skill}", float(np.mean(values)))
+        # The skill speed curriculum: each capped skill's speed level and its share of attempts
+        # passed at speed (what moves that level).
+        speeds, fast = {}, {}
+        for info in self.episodes:
+            for skill, speed in info.get("skill_speed", {}).items():
+                speeds.setdefault(skill, []).append(speed)
+            for skill, at_speed in info.get("module_speed_results", []):
+                fast.setdefault(skill, []).append(at_speed)
+        for skill, values in speeds.items():
+            self.logger.record(f"skill_speed/{skill}", float(np.mean(values)))
+        for skill, values in fast.items():
+            self.logger.record(f"skill_speed_pass_rate/{skill}", float(np.mean(values)))
         if levels:  # the skill-weighted mean, as progress/difficulty, beside the skills
             self.logger.record("skill_difficulty/mean", float(np.mean([info["difficulty"] for info in self.episodes])))
         for skill, values in attempts.items():
@@ -371,6 +449,9 @@ def main() -> None:
         seed=args.seed,
         vec_env_cls=vec_cls,
         env_kwargs={},
+        # Workers ignore Ctrl+C so the main process can still read their levels when it saves;
+        # in-process environments must not, or Ctrl+C would stop nothing.
+        wrapper_class=ignore_interrupts if vec_cls is SubprocVecEnv else None,
     )
     if args.normalize:
         stats_path = normalizer_path(args.resume) if args.resume else None
@@ -423,6 +504,10 @@ def main() -> None:
             adopted = adopt_constant_inputs(model, env)
             if adopted:
                 print(f"observation inputs {adopted} were constant in the checkpoint: unit variance, zero weights")
+            widened = widen_inputs(model, env, eval_env.observation_slices())
+            if widened:
+                print("widened normaliser std for speed inputs (policy unchanged): "
+                      + ", ".join(f"#{i} {old:.2f} -> {new:.2f}" for i, old, new in widened))
     else:
         model = algo("MlpPolicy", env, verbose=1, seed=args.seed, tensorboard_log=str(log_dir), **options)
     model.set_logger(configure(str(run_log_dir), ["stdout", "csv", "json", "tensorboard"]))
@@ -441,6 +526,7 @@ def main() -> None:
         metrics.save_state("final")
         print(f"saved to {model_dir / 'final.zip'}")
     except KeyboardInterrupt:
+        finish_pending_step(env)  # the workers kept running; take the step they were answering
         save_checkpoint(model, model_dir, "interrupted")
         metrics.save_state("interrupted")
         print(f"\ninterrupted at {model.num_timesteps} steps, saved to {model_dir / 'interrupted.zip'}")

@@ -629,6 +629,7 @@ def test_reward_tracks_speed_and_direction(cfg_factory):
     cfg = cfg_factory()
     cfg.command_speed_range = (0.75, 0.75)
     cfg.command_speed_difficulty_shift = 0.0
+    cfg.skill_speed_factor = {}  # the fixed 0.75 m/s command, not Procedural's paced ones
     env = ParkourEnv(cfg)
     try:
         env.reset(seed=0)
@@ -1277,7 +1278,9 @@ def test_climb_rises_straight_from_the_floor_edge(difficulty):
     cursor = Cursor(x=5.0, z=1.0)
     climb = mod_climb(np.random.default_rng(0), difficulty, cursor).boxes[0]
     assert climb.pos[0] - climb.size[0] == pytest.approx(5.0)  # no gap before the riser
-    assert climb.pos[2] + climb.size[2] == pytest.approx(1.0 + 0.15 + 0.3 * difficulty**2)
+    from g1_parkour.terrain.parkour import CLIMB_RISE
+
+    assert climb.pos[2] + climb.size[2] == pytest.approx(1.0 + CLIMB_RISE[0] + (CLIMB_RISE[1] - CLIMB_RISE[0]) * difficulty**2)
     # The riser is solid down to the floor slab's underside: no slot under it at any rise.
     assert climb.pos[2] - climb.size[2] == pytest.approx(1.0 - PLATFORM_THICKNESS)
     assert cursor.z == pytest.approx(climb.pos[2] + climb.size[2])
@@ -2471,6 +2474,7 @@ def test_run_waypoints_ask_for_a_sprint_on_top_of_the_sampled_speed(difficulty, 
     from g1_parkour.env import ParkourEnv
 
     cfg = tasks.parkour_cfg()
+    cfg.skill_speed_factor = {}  # the boosts apply without the speed curriculum
     cfg.terrain.params = {"num_modules": 2, "skills": ("run", "hurdle"),
                           "skill_weights": {"run": 1.0, "hurdle": 1.0}}
     cfg.terrain.curriculum = False
@@ -2521,3 +2525,29 @@ def test_the_sprint_is_in_the_speed_command_the_policy_sees_and_is_rewarded_on()
         assert fast_terms["progress"] > slow_terms["progress"]
     finally:
         env.close()
+
+
+def test_subprocess_workers_ignore_ctrl_c_so_an_interrupt_still_saves_their_levels():
+    import signal
+    from scripts import train
+
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        assert train.ignore_interrupts("env") == "env"
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    import inspect
+    assert "wrapper_class=ignore_interrupts if vec_cls is SubprocVecEnv else None" in inspect.getsource(train.main)
+
+
+def test_an_interrupt_collects_the_step_the_workers_are_still_answering():
+    from types import SimpleNamespace
+    from scripts import train
+
+    calls = []
+    inner = SimpleNamespace(waiting=True, step_wait=lambda: calls.append("step_wait"))
+    train.finish_pending_step(SimpleNamespace(venv=inner))  # through a VecNormalize-style wrapper
+    assert calls == ["step_wait"]
+    train.finish_pending_step(SimpleNamespace(venv=SimpleNamespace(waiting=False, step_wait=lambda: calls.append("x"))))
+    assert calls == ["step_wait"]  # nothing pending, nothing collected

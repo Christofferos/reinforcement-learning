@@ -350,15 +350,16 @@ class RunClockActor(Actor):
         self.start_step, self.limit, self.finished = None, None, False
 
     def allowed_time(self, env) -> float | None:
-        """Seconds allowed to cross, from the module's waypoint speeds; None without a command."""
+        """Seconds allowed to cross: what the module's speed command takes (``ParkourEnv._command_time``,
+        the speed profile's slowing for a slower module ahead included) over ``required_share``,
+        plus ``GRACE``; None without a command. Until 2026-10-20 it took each stretch at its
+        waypoint's full speed, so a run braking for a tilt passage or hurdle as the profile asked
+        ran out of time: procedural_0.0.12 ended 7 of 12 run-and-tilt-passage courses too_slow."""
         x0, x1 = self.x_range
-        points = [(x, i) for i, x in enumerate(env._waypoints[:, 0]) if x0 < x <= x1 + 1e-6]
-        speeds = [float(env._waypoint_speeds[i]) for _, i in points]
-        if not points or min(speeds) <= 0.0:
+        indices = [i for i, x in enumerate(env._waypoints[:, 0]) if x0 < x <= x1 + 1e-6]
+        if not indices or min(float(env._waypoint_speeds[i]) for i in indices) <= 0.0:
             return None
-        edges = [x0] + [x for x, _ in points]
-        expected = sum((b - a) / v for a, b, v in zip(edges[:-1], edges[1:], speeds))
-        return expected / self.required_share + self.GRACE
+        return env._command_time(indices) / self.required_share + self.GRACE
 
     def elapsed(self, env) -> float:
         return 0.0 if self.start_step is None else (env._step_count - self.start_step) * env.dt
@@ -433,3 +434,131 @@ class RunClockActor(Actor):
             if k == len(chars) - 2:  # the decimal point, after the whole seconds
                 markers.append(box(centre + pitch / 2, -height / 2, thick / 2, thick / 2))
         return markers
+
+
+class GrilleActor(Actor):
+    """Swings a vent's grille cover open on its top hinge once the robot comes within
+    ``trigger`` metres of the opening it covers, easing up to ``open_angle`` degrees over
+    ``duration`` seconds; it starts every episode closed and stays open. The cover is a mocap
+    body of decoration only, so this is all the robot ever sees of it (and in training, with
+    nothing drawn, the body is empty)."""
+
+    def __init__(self, x_range, body: str, opening: tuple[float, float], open_angle: float,
+                 trigger: float = 1.0, duration: float = 0.6):
+        super().__init__(x_range)
+        self.body = body
+        self.opening = np.asarray(opening, dtype=float)
+        self.open_angle = open_angle
+        self.trigger = trigger
+        self.duration = duration
+        self.opened_at: float | None = None
+        self.done = False
+
+    def bind(self, env) -> None:
+        self.mocap_id = int(env.model.body_mocapid[env.model.body(self.body).id])
+
+    def angle(self, env) -> float:
+        """Degrees open now: 0 closed, ``open_angle`` fully open."""
+        if self.opened_at is None:
+            return 0.0
+        t = min(max((float(env.data.time) - self.opened_at) / self.duration, 0.0), 1.0)
+        return self.open_angle * t * t * (3.0 - 2.0 * t)  # smoothstep: eases out and in
+
+    def _pose(self, env) -> None:
+        half = -np.deg2rad(self.angle(env)) / 2.0  # about the hinge's y axis, the free edge swinging out
+        env.data.mocap_quat[self.mocap_id] = (np.cos(half), 0.0, np.sin(half), 0.0)
+
+    def reset(self, env) -> None:
+        self.opened_at, self.done = None, False
+        self._pose(env)
+
+    def before_step(self, env) -> None:
+        if self.done:
+            return
+        if self.opened_at is None:
+            if np.linalg.norm(env.root_pos[:2] - self.opening) > self.trigger:
+                return
+            self.opened_at = float(env.data.time)
+        self._pose(env)
+        self.done = self.angle(env) >= self.open_angle
+
+
+class AirLiftActor(Actor):
+    """An updraft over a vent's ledge that helps a robot back onto its feet after a crawl: while
+    the robot's base is over the ledge and below standing height, it is pushed up by up to
+    ``share`` of the robot's weight, all of it at ``low`` above the ledge (on hands and knees)
+    and fading to nothing at standing height, so it can lift the robot but never float it.
+    The force goes through ``qfrc_applied`` on the base's free joint, like the wind turbine's."""
+
+    STREAKS = 24
+    STREAK_HEIGHT = 2.0
+    """How high above the grate the drawn air rises before it fades out."""
+    IDLE_SPEED, RUSH_SPEED = 0.8, 6.0
+    """m/s the drawn air rises at: drifting while idle, rushing up at full lift."""
+
+    def __init__(self, x_range, floor_z: float, low: float = 0.3, share: float = 0.5,
+                 grate: tuple[float, float, float, float] | None = None):
+        super().__init__(x_range)
+        self.floor_z = floor_z
+        self.low = low
+        self.share = share
+        self.lifting = 0.0
+        self.grate = grate
+        """(x0, x1, y, half-width) of the floor grate the air is drawn rising from; None draws none."""
+        # Where each drawn streak rises (a share of the grate's length and width) and its phase.
+        self.streaks = np.random.default_rng(0).uniform(0.0, 1.0, size=(self.STREAKS, 3))
+        self.shown = 0.0  # the drawn strength, smoothed so the air speeds up and calms down
+        self.travel = 0.0  # how far the drawn air has risen, in streak heights
+
+    def reset(self, env) -> None:
+        # At reset, after the mass randomisation; standing is the base's nominal height.
+        self.weight = float(env.model.body_subtreemass[env.model.body(env.robot.root_body).id]) * GRAVITY
+        self.standing = env.cfg.nominal_base_height
+        self.lifting = self.shown = self.travel = 0.0
+
+    def force(self, env) -> float:
+        """Newtons up on the base now."""
+        x = float(env.data.qpos[0])
+        height = float(env.data.qpos[2]) - self.floor_z
+        if not (self.x_range[0] <= x <= self.x_range[1]) or height < -0.1:  # off the ledge, or past its drop
+            return 0.0
+        deficit = (self.standing - height) / (self.standing - self.low)
+        return self.share * self.weight * float(np.clip(deficit, 0.0, 1.0))
+
+    def before_step(self, env) -> None:
+        lift = self.force(env)
+        if lift or self.lifting:
+            env.data.qfrc_applied[2] = lift  # the base's world-frame z force
+        self.lifting = lift
+        if self.grate is not None:  # the drawn air: eased towards the lift, and moved on by its speed
+            self.shown += 0.15 * (lift / (self.share * self.weight) - self.shown)
+            self.travel = (self.travel + self.speed() * env.dt / self.STREAK_HEIGHT) % 1.0
+
+    def speed(self) -> float:
+        """m/s the drawn air rises at now."""
+        return self.IDLE_SPEED + (self.RUSH_SPEED - self.IDLE_SPEED) * self.shown
+
+    def markers(self, env) -> list[dict]:
+        """Air streaks rising from the grate: faint and drifting while idle, rushing up while the
+        updraft lifts the robot, stretched with their speed like motion blur, fading in just
+        above the grate and out towards the top."""
+        if self.grate is None:
+            return []
+        x0, x1, y, half = self.grate
+        length = 0.05 + 0.06 * self.speed()  # half-length: 0.1 m drifting, 0.8 m rushing
+        alpha = 0.12 + 0.5 * self.shown
+        markers = []
+        for along, across, phase in self.streaks:
+            rise = (phase + self.travel) % 1.0
+            fade = min(1.0, rise / 0.1) * (1.0 - rise)
+            markers.append(dict(
+                type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+                pos=np.array([x0 + along * (x1 - x0), y + (2.0 * across - 1.0) * half,
+                              self.floor_z + 0.05 + rise * self.STREAK_HEIGHT]),
+                size=np.array([0.008, length, 0.0]),
+                mat=np.eye(3).ravel(),
+                rgba=(0.85, 0.95, 1.0, alpha * fade), emission=0.5, label="", group=2,
+            ))
+        return markers
+
+

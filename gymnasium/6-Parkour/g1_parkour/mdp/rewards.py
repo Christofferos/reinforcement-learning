@@ -16,6 +16,14 @@ class RewardCfg:
     velocity_tracking: float = 0.0
     """Maximum reward for matching the waypoint's commanded planar velocity."""
     velocity_tracking_sigma: float = 0.35
+    velocity_tracking_sigma_rel: float = 0.0
+    """Widens the tracking kernel with the command: its width is the larger of
+    ``velocity_tracking_sigma`` and this share of the commanded speed. At a fixed 0.5 m/s width a
+    robot 1.1 m/s short of a sprint earned 1% of the term, nearly nothing for speeding up."""
+    speed_shortfall: float = 0.0
+    """Penalty per m/s that the speed toward the waypoint falls short of the command, every step
+    with a command. Linear, so it pulls however far short the robot is; the tracking kernel's
+    pull fades with the gap. Faster than the command costs nothing here."""
     """Velocity-error tolerance in m/s for the exponential tracking reward."""
     waypoint_bonus: float = 10.0
     goal_bonus: float = 50.0
@@ -76,6 +84,9 @@ class RewardCfg:
     durations while exactly one foot is on the ground, capped at ``feet_air_time_threshold``.
     Only paid when a non-zero speed is commanded."""
     feet_air_time_threshold: float = 0.4
+    feet_air_time_flight_speed: float = float("inf")
+    """From this commanded speed (m/s) a flight phase, both feet off the ground, counts as well:
+    a run's stride has one, and paying only single stance favoured walking."""
     feet_step_ahead: float = 0.0
     """Touchdown reward for alternating steps: paid when a foot lands and the other foot was
     the last to land, scaled by how far ahead it lands relative to the stance foot along the
@@ -84,6 +95,10 @@ class RewardCfg:
     the torso faces; a repeated hop on one foot earns nothing. Only paid when a non-zero speed
     is commanded."""
     feet_step_ahead_margin: float = 0.15
+    feet_step_ahead_margin_time: float = 0.0
+    """Seconds of the commanded speed the step-ahead saturation also allows: the margin is the
+    larger of ``feet_step_ahead_margin`` and this times the command, so a sprint's longer steps
+    keep paying (0.15 s: 0.3 m at 2 m/s, 0.75 m at 5 m/s, where steps are ~1 m)."""
     feet_step_symmetry: float = 0.0
     """Penalty per metre of difference between consecutive left and right step lengths (along
     the direction to the waypoint), paid at each alternating touchdown. A gallop or limp, where
@@ -148,6 +163,7 @@ def terms(
     ceiling_overlap: float = 0.0,
     ceiling_touch: bool = False,
     supported: bool = True,
+    speed_toward: float = 0.0,
     height_deficit: float = 0.0,
     vertical_rate: float = 0.0,
 ) -> dict[str, float]:
@@ -158,7 +174,8 @@ def terms(
     out = {
         "progress": gate * cfg.progress * progress_rate * (1.0 if cfg.progress_per_second else dt),
         "velocity_tracking": gate * cfg.velocity_tracking * float(
-            np.exp(-velocity_error_squared / cfg.velocity_tracking_sigma**2)
+            np.exp(-velocity_error_squared / max(
+                cfg.velocity_tracking_sigma, cfg.velocity_tracking_sigma_rel * (target_speed or 0.0)) ** 2)
         ) if target_speed is not None else 0.0,
         "feet_air_time": cfg.feet_air_time * min(feet_air_time, cfg.feet_air_time_threshold)
         if moving else 0.0,
@@ -176,6 +193,8 @@ def terms(
         "alive": cfg.alive,
         "upright": cfg.upright * upright,
         "base_height": cfg.base_height * -(height_error**2),
+        "speed_shortfall": cfg.speed_shortfall * -max(0.0, target_speed - speed_toward)
+        if target_speed is not None and moving else 0.0,
         "base_height_low": cfg.base_height_low * -max(0.0, height_deficit - cfg.base_height_low_deadband),
         "vertical_progress": cfg.vertical_progress * vertical_rate,
         "lateral_velocity": cfg.lateral_velocity * abs(lateral_speed),

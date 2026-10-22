@@ -60,10 +60,13 @@ Procedural, each skill's level averaged over the training workers, so courses lo
 did in training), otherwise the task's starting difficulty, and prints which one it picked. A
 skill the checkpoint never trained, such as a newly added module, starts at the task's
 starting difficulty (0.05 for Procedural).
-Procedural playback courses draw from every module, the experimental ones included, each
-equally likely, so watching or evaluating a model shows them all; `--training-mix` draws only
+Procedural playback courses draw from every module, experimental ones included, but the
+trampoline (`play.LEFT_OUT`; name it with `--skills` to see it), each equally likely, so watching
+or evaluating a model shows them all; `--training-mix` draws only
 the training skills, also each equally likely, and `--skills <module> ...` names the modules.
-Training and the evaluation it runs keep training's practice-weighted mix.
+Training and the evaluation it runs keep training's practice-weighted mix. Each playback session starts
+from a random seed, which it prints (`--seed N` replays that session); until 2026-10-21 every
+session started at seed 0, so the same few courses came first each time.
 
 ### Tensorflow monitoring:
 
@@ -98,7 +101,8 @@ Their observations and actions are unchanged, so they load and run, but their ro
 | `procedural_0.0.4` | 1.0 | 1.0 | 1.0-1.75 m/s |
 | `procedural_0.0.5` | 1.25 | 1.0 | 1.0-1.75 m/s |
 | `procedural_0.0.6` | 2.0 | 1.0 | 1.0-1.75 m/s |
-| `procedural_0.0.7` onwards | 2.0 | 1.5, then 2.0, then 3.0 | 1.0-1.75 m/s |
+| `procedural_0.0.7`-`0.0.11` | 2.0 | 1.5 | 1.0-1.75 m/s, then the pace (from `0.0.9`) |
+| `procedural_0.0.12` onwards | 2.0 | 2.0, then 3.0 | the pace |
 
 To see an old model as it trained, set its strength back before playing or evaluating it, and
 restore the current value afterwards:
@@ -316,7 +320,8 @@ testing stones noise-free under pushes or full noise.
 `procedural_0.0.5` and older checkpoints saved one level per worker; resuming one starts
 every skill at that worker's level (0.70-0.75), and the windows sort them out within minutes.
 
-- **Climb**: a step up of 0.15 + 0.3 `d`² m (0.15 m at `d` = 0, 0.23 m at 0.5, 0.45 m at 1), rising straight from the end
+- **Climb**: a step up of 0.15 + 0.28 `d`² m (`CLIMB_RISE`: 0.15 m at `d` = 0, 0.22 m at 0.5, 0.43 m at 1, the rise
+  `procedural_0.0.13` had reached, since 2026-10-21; it was 0.45 m at 1), rising straight from the end
   of the floor so the robot can stand against the riser before stepping up. The block reaches
   down to the floor's underside, so no slot opens under a riser taller than the 0.4 m platform
   thickness. The humanoid's knee is 0.43 m and its hip 0.79 m above the floor and it has no
@@ -347,7 +352,8 @@ every skill at that worker's level (0.70-0.75), and the windows sort them out wi
   `TUNNEL_POST_LENGTH`), standing on the floor's edges (they used to hang half over the pit
   beside it), not side walls as long as the roof. A tunnel bar touched from below no longer counts as the ground
   the robot stands on, which had read the floor at bar height and asked it to stand up.
-- **Hurdle**: 0.2 + 0.3 `d`² m (0.2 m at `d` = 0, 0.28 m at 0.5, 0.5 m at 1; 63% of hip height);
+- **Hurdle**: 0.2 + 0.22 `d`² m (`HURDLE_HEIGHT`: 0.2 m at `d` = 0, 0.26 m at 0.5, 0.42 m at 1, the height
+  `procedural_0.0.13` had reached at level 0.85, since 2026-10-21; it was 0.5 m at 1, 63% of hip height);
   it went to 0.65 m. Hurdle and climb grow with `d`² because `procedural_0.0.2` stepped over or
   onto 0.20 m every time and failed from 0.24 m: linear growth put every obstacle at
   `d` = 0.38 past that line, so it practised only obstacles it always failed.
@@ -395,12 +401,114 @@ every skill at that worker's level (0.70-0.75), and the windows sort them out wi
   scored 65%, 60% and 48% at 1.25x, 1.5x and 2x on the same courses, so `procedural_0.0.6`
   starts with that dip to relearn.
 - **Arm strength** (same mechanism, `shoulder1`, `shoulder2`, `elbow`): 1.5x (15 Nm) from
-  `procedural_0.0.7`, then 2x, then 3x, a step per run like the legs. The arms were 10 Nm per
+  `procedural_0.0.7`, 2x from `procedural_0.0.12` (0.0.11 finished 14/24 courses at 1.5x and
+  16/24 at 2x), then 3x. The arms were 10 Nm per
   joint on a 42 kg robot: on hands and knees about 165 N rests on the hands, which with bent
   arms needs ~20 Nm at each elbow; a push up off the ground or the air vent's hand support
   needs more. `procedural_0.0.6` had an arm at its limit on 96% of steps, swinging them at full
   force, so stronger arms make the same swings overshoot: on full `d` = 0.6 courses it scored
   58% at 1x, 46% at 1.5x, 27% at 2x and 29% at 3x.
+- **Speed curriculum** (from `procedural_0.0.9`, Procedural): every waypoint's speed command is
+  the pace times its module's factor (`skill_speed_factor`: run 1.0, lateral shift 0.8, gap
+  0.75, ramp and wind 0.7, down to 0.3-0.4 for water, stairs, hurdles and climbs), within ±15%,
+  capped per slow skill (`skill_speed_cap`: climbs and water 0.8 m/s, stairs 1.0, hurdles 1.2,
+  ...) so obstacles stay slow however high the pace climbs. Each worker's pace starts at 2.0 m/s
+  and rises 0.1 m/s whenever its last 20 episodes covered 80% of the commanded speed
+  (command-weighted, each step's speed toward its waypoint capped at its command), falling
+  under 60%, up to 5 m/s (7 m/s from `procedural_0.0.12`: 0.0.11 reached 5.0 after 37M steps and
+  ran runs at 3.65 m/s there); it is saved with the checkpoint's levels (`"pace"`) and logged as
+  `progress/pace` and `progress/speed_covered`. This replaces `command_speed_range`'s sampling
+  and the run's boost. `procedural_0.0.8` ran 1.2-1.4 m/s whatever it was asked (1.33 at a 2 m/s
+  command, 1.41 at 3) and fell at every 4 m/s one, so the commands have to rise with it.
+  Rewards for speed: the velocity-tracking kernel widens to 30% of the command
+  (`velocity_tracking_sigma_rel`; 1.1 m/s short of a 2.4 m/s sprint now earns ~10% of the term,
+  0.8% before), each m/s short of the command costs 0.5 a step (`speed_shortfall`, 1.0 from `procedural_0.0.10`), and
+  `clip_progress` is 6 m/s. A larger progress weight would not help: over a fixed distance
+  progress totals the same at any speed. The run clock was on as a backstop (`RUN_CLOCK_SHARE`
+  0.45-0.6) until 2026-10-20, when it was switched off. Hurdles, climbs, stairs up and the crumbling bridge join stepping stones at 0.6x
+  action noise, now that the bounds loss has brought the actions inside their range.
+  For a run's gait: flight phases (both feet off the ground) count as `feet_air_time` from a
+  2 m/s command (`feet_air_time_flight_speed`; it paid single stance only, favouring a walk),
+  `feet_step_ahead` saturates at the larger of 0.3 m and 0.15 s of the command (0.75 m at 5 m/s;
+  `feet_step_ahead_margin_time`), runs and lateral shifts get 1.2x action noise to explore, and
+  gaps and rubble are capped at 3.0 and 2.5 m/s (the height scan's 1.4 m is 0.47 s at 3 m/s).
+  On every resume `train.py` widens the observation normaliser for the speed inputs
+  (`widen_inputs`, `SPEED_INPUT_STD`): procedural_0.0.8's forward velocity (std 0.51) and speed
+  command (0.53) would have read 8 and 7 std at 5 m/s, its lateral and vertical velocity past the
+  ±10 clip; now 1.5, 0.75, 0.75 and 1.3, with the first-layer weights scaled by the same factors
+  so the actor and critic give exactly the same outputs.
+  From `procedural_0.0.10`, three changes after `procedural_0.0.9`'s pace rose 2.0 → 2.9 while
+  it still ran 1.37 m/s at a 2.9 m/s command: the pace is judged on the fast, open modules alone
+  (`pace_skills`: run, lateral shift, gap, ramp, wind turbine, stepping stones), since the slow
+  modules' easily met commands had carried it; those six are weighted 3.0 (`SPRINT_SKILLS`;
+  wind turbines 2.0, stepping stones 0.5) and every other skill 0.5, so at 0.0.9's levels the
+  pace modules are ~54% of modules, up from ~20% (runs were ~1.3%), and runs are 6-10 m long; a
+  shortfall costs 1.0 a step per m/s instead of 0.5 (played at pace 2.9, 0.0.9 earned 2.2-2.8 a
+  step on slow modules, whose commands are easily met, but 1.1-1.5 on sprints run at half their
+  command, so its velocity tracking came from slow obstacles; going 1.45 -> 1.8 m/s on a 9 m run
+  now gains ~240 instead of ~125) and the crumbling bridge is capped at 1.5 m/s; and the hip pitch and knee
+  targets reach 1.15x and 1.2x further (`joint_action_scale`; the knee reached −87°, a sprint's
+  swing bends ~110-130°). Played at its levels and pace, `procedural_0.0.9` passed 16% of
+  courses at 1x, 25% at 1.15x / 1.2x and 0% at 1.3x / 1.4x, so the range widens a step per run.
+  From `procedural_0.0.11`, a speed profile (`speed_accel`, `speed_decel`, 2 m/s² each) ramps
+  the command across waypoint boundaries instead of jumping: a stretch before a slower one starts
+  slowing early enough to reach its speed by the waypoint switch, 0.7 m short of the boundary
+  (slow into a precise module), and before a faster one a module's flat run-out
+  (`ModuleOutput.exit_flat`, less 0.6 m to recover past its last hazard, `speed_up_recovery`)
+  already speeds up for it (fast out); the next stretch carries on from there at the same rate.
+  A climb's 0.8 m/s used to jump to a run's 2.9 m/s, charging a second of shortfall no robot
+  could avoid, while a run asked 2.9 m/s until 0.24 s before a climb's riser. `procedural_0.0.9`
+  gained only 0.6 m/s in the second after a command rise and lost 0.1 m/s after a drop. The
+  profile lives in `command_speed`, so the observation, the rewards and the pace all read it.
+  A run's clock is set from the time this profile itself takes over the run
+  (`ParkourEnv._command_time`), braking for a slower module ahead included. Until 2026-10-20 it
+  timed each stretch at its waypoint's full sprint, so a run braking for a tilt passage or a
+  hurdle as the profile asked ran out of time: `procedural_0.0.12` (pace ~6) ended 7 of 12
+  run-and-tilt-passage courses and 2 of 12 run-and-hurdle courses `too_slow`; with the fix, 0,
+  and it finished 10 and 8 of them instead of 3 and 4.
+  Also from `procedural_0.0.11`: speed caps that rise with a skill's level, a (level 0, level 1)
+  pair in `skill_speed_cap` (stones and tunnel 1.2-2.5 m/s, beam and icy slide 1.2-3.0, seesaw
+  1.0-3.0, stairs down 0.8-1.6, rubble 2.0-3.5), so promotion speeds a skill up and demotion
+  slows it back down; higher fixed caps on modules whose cap, not the robot, had set their speed
+  (crumbling bridge, air vent, spinning barrel, ball balance and sliding elevator 3.0 m/s, tilt
+  passage and water tank 1.5, gap 3.5; hurdle, climb and stairs up held at 1.2, 0.8 and 1.0).
+  Played at its levels and pace 3.65, `procedural_0.0.10` already went faster than the old caps
+  on most of them and still earned 1.9-3.0 a step at the new commands; it finished 8/16
+  crumbling-bridge courses at the new cap against 3/16 at the old 1.5 m/s, its planks dropping
+  after each touch; stepping stones' action noise 0.6 -> 0.8, to find one step a
+  stone at speed; and the start and finish pads (and modules without a factor) at the full
+  pace (`default_speed_factor` 1.0, was 0.6); and the hip pitch and knee range one step wider,
+  1.22x and 1.3x (`procedural_0.0.10` played at its levels and pace passed 11/24 courses at
+  1.15 / 1.2, 16/24 at 1.22 / 1.3 and 7/24 at 1.3 / 1.4). From `procedural_0.0.12`, 1.3x and 1.4x
+  with 2x arms (0.0.11 at pace 5: 9/24 at 1.22 / 1.3, 14/24 at 1.3 / 1.4, 16/24 with 2x arms too).
+  Also from `procedural_0.0.12`, a speed curriculum per skill (`skill_speed_curriculum`): every
+  capped skill's command is its own speed level, starting where the pace and its cap put it
+  (0.8 m/s for climbs to 3.5 for gaps at pace 5) and moved by its module attempts like its
+  level: 0.25 m/s up once 75% of a window of 20 passed *at speed* (passed, covering 75% of the
+  command on the module, `skill_speed_covered`), down below 50%, between 0.5 m/s and its cap plus
+  1.5 m/s (`skill_speed_headroom`). A pass alone does not count, or the level would rise without
+  the robot speeding up. From `procedural_0.0.14` the uncapped sprints (run, lateral shift, ramp,
+  wind turbine) have speed levels too, with no ceiling, since 0.0.13's pace reached its 7 m/s
+  ceiling and held them there; the pace now sets only the start and finish pads and is judged on
+  them alone. That ceiling was not real speed: judged on all six sprint modules together, gap
+  and stones (on their own, lower speed levels, covered 81% and 96%) carried it over 80% while
+  0.0.13's runs averaged 4.77 m/s against 6.78 asked (70%) and lateral shifts 2.80 against 5.38
+  (56%). An attempt now counts as at speed only if the robot also averaged within 1.0 m/s of the
+  command (`skill_speed_gap`), the binding rule above 4 m/s, where 75% let a sprint's command
+  run up to 1.75 m/s ahead of the robot. Also from
+  0.0.14, higher caps where 0.0.13 reached its ceiling: icy slide 1.2-5.0 m/s (was 1.2-3.0),
+  stairs down 0.8-3.5 (0.8-1.6), water tank 3.5 (1.5). Speed levels are saved with the skills' as `"speed:<skill>"`,
+  logged as `skill_speed/<skill>` and `skill_speed_pass_rate/<skill>`; checkpoints without them
+  start each skill from the pace and its cap. 0.0.11 at pace 5 asked their cap of ten skills and
+  passed the mastered ones 74-95% of the time, so the caps, not the robot, had set their speed.
+  `procedural_0.0.10` ended at pace 3.65 and ran
+  runs at 2.85 m/s (p90 3.07, max 3.37) against 1.37 for `procedural_0.0.9`, but crossed
+  stones at 1.26 m/s against their 1.5 m/s cap, two steps a stone.
+- **Ground under the course**: the track-and-field ground lies `pit_depth` (4 m) below the
+  course's lowest waypoint (from 2026-10-20; it was fixed 4 m below the start). Stairs down, gap
+  drops and slides add up: 12% of full-difficulty courses went below −2 m and 0.8% into the
+  ground (to −5.7 m), where a robot falling short could land and walk on, too shallow for
+  `fell_off_course` (1 m under the lowest waypoint). Level courses keep the ground at −4 m.
 - **Run** (a sprint): its waypoints ask for the course's sampled speed plus 0.5 m/s at `d` = 0
   to 1.0 m/s at `d` = 1 (`ModuleOutput.speed_boost`, added at reset), so 1.5-2.25 m/s at `d` = 0
   and 2.0-2.75 m/s at `d` = 1 on Procedural's 1.0-1.75 m/s commands. The policy sees it through
@@ -408,10 +516,11 @@ every skill at that worker's level (0.70-0.75), and the windows sort them out wi
   it: velocity tracking against the higher command, and a progress cap raised to it. Its
   normaliser's spread for that input (mean 1.22, std 0.60 in `procedural_0.0.4`) puts even
   2.75 m/s only 2.5 std out, so the boosted commands need no rescaling.
-  A clock is built but off (`RUN_CLOCK_SHARE` = None; (0.5, 0.65) turns it on): with it, from
-  entering the module the robot has the time
-  its waypoint speeds ask for, divided by 50% (`d` = 0) to 65% (`d` = 1) of that speed
-  (`RUN_CLOCK_SHARE`), plus 0.3 s to speed up, or the episode ends `too_slow` (no fall
+  A clock is built but off from 2026-10-20 (`RUN_CLOCK_SHARE` = None; it was (0.45, 0.6) for
+  `procedural_0.0.9`-`0.0.12`, and setting that back turns it on): with it, from entering the
+  module the robot has the time its speed command takes (braking for a slower module ahead
+  included), divided by 45% (`d` = 0) to 60% (`d` = 1),
+  plus 0.3 s to speed up, or the episode ends `too_slow` (no fall
   penalty; for the curriculum, a failed run). `procedural_0.0.6` averaged 64%, 59% and 55% of
   the command at `d` = 0, 0.5 and 1 (1.20-1.32 m/s against 1.90-2.41 m/s), whatever the boost,
   so the clock turns the run's level into a speed curriculum: it settles where the robot keeps
@@ -556,12 +665,19 @@ module of the course is then at exactly that difficulty.
 - **`crumbling_bridge`**: a sagging rope bridge of 0.3 m planks with 4-15 cm gaps over a pit;
   each plank drops 1 s (`d` = 0) to 0.5 s (`d` = 1) after the robot first touches it, drifting
   and tumbling its own random way. Planks are mocap bodies (no joints).
-- **`tilt_passage`**: a corridor between two 1 m walls that fill the floor to its edges,
-  narrowing from 0.8 m (`d` = 0, walked facing forward) to 0.28 m (`d` = 1) over 1.5-3 m. Without
-  touching the walls the humanoid needs 0.32-0.34 m facing forward in any leg pose, 0.33 m
-  sideways in its bent-knee stance and 0.24 m sideways with straight legs, so the narrowest
-  makes it turn sideways and straighten up; the width narrows smoothly, so every few degrees
-  of turn help. The walls sit below the shoulders (arms out to 0.7 m at 1.2-1.3 m pass over
+- **`tilt_passage`**: a corridor between two walls that fill the floor to its edges,
+  narrowing from 0.8 m (`d` = 0) to 0.35 m (`d` = 1) over 1.5-3 m while
+  the walls rise from 0.3 m to 1 m (`TILT_PASSAGE_WALL_HEIGHT`, from 2026-10-18). At 1 m from the
+  start, `procedural_0.0.9` passed none in 33M steps, even at `d` = 0: nothing it had trained on
+  rose above the 0.45 m climbs, so the walls read 4.6-7.4 std on its settled normaliser and it
+  lurched into them with its arms and waist. Noise-free at `d` = 0 it passed 10/10 between
+  0.3 m walls, 9/10 at 0.45 m, 3/10 at 0.6 m and 1/10 at 0.8 m. The narrowest, 0.35 m, just
+  fits the humanoid facing forward (standing, it touches a wall below 0.34 m), its forearms on
+  the 1 m wall tops like parallel bars: the skill `procedural_0.0.13` learnt, shoulders half
+  turned (~30°), legs straight down the corridor. Until 2026-10-21 it narrowed to 0.28 m to make
+  it turn sideways, which it never learnt: 10/12 passed at 0.33 m, 0/12 at 0.28 m (9 wedged in,
+  stalled), and walking sideways would fight the heading, lateral-velocity and stride terms
+  every module shares. The walls sit below the shoulders (arms out to 0.7 m at 1.2-1.3 m pass over
   them) and are `Box.wall`: a ground ray that starts inside one, from a crouching robot, now
   reads it as a wall, where `mj_ray` skipped it and read the floor beside it. Turned sideways
   the scan sees only 0.4 m along the corridor, so it is flat and empty. The heading and
@@ -575,12 +691,30 @@ module of the course is then at exactly that difficulty.
   overlap into a bumpy walkway with 0.07 m dips and the smallest just touch, with a sideways
   jitter up to 0.12 m. The crests stay a stride apart however big the balls; the 0.2 m scan
   puts two to four rays on every ball.
-- **`air_vent`**: a low duct to crawl up through, then stand up and walk on. Its roof funnels
-  down from 1.45 m over 1 m to 1.2 m (`d` = 0, a deep duck-walk) to 0.95 m (`d` = 1, hands and
-  knees). From the end of that inlet the floor ramps up 0.15 m (`d` = 0) to 0.25 m (`d` = 1)
-  over the duct's 1.5-3 m, the roof following it at the same height above the floor, and the
-  duct opens where the ramp ends; the run-out after it is 0.6 m longer than `EXIT_RUNOUT` for
-  standing up. Under
+- **`air_vent`**: a low, narrow duct to crawl up through, then stand up, step off and walk on.
+  It is 0.88 m wide inside at every level (`AIR_VENT_WIDTH`, from 2026-10-18; it used to fill
+  the 2.4 m floor): standing with its arms out the robot is 0.78 m across, so it is closed in on
+  every side. The level lengthens it instead of narrowing or lowering it. The
+  duct opens in a wall across the floor, so the only way on is through it. Its roof funnels
+  down from 1.45 m over 1 m to 1.32 m at every level (`AIR_VENT_CLEARANCE`, a duck-walk; until
+  2026-10-18 it fell from 1.2 m at `d` = 0 to 0.95 m at `d` = 1, hands and knees). That is above
+  the 1.22 m crawl clearance, so the duct is a low tunnel under the tunnel's rules. The roof
+  then bends round (`AIR_VENT_BEND_RADIUS` 1.2 m, six chords) into the ramp's roof over the
+  floor's change from flat to ramp, where the two used to meet in a sharp edge. From the end of
+  that inlet the floor climbs 15° (`AIR_VENT_RAMP_ANGLE`; 5-6° until
+  2026-10-18), 0.67 m over 2.5 m (`d` = 0) to 1.07 m over 4 m (`d` = 1), then runs flat for up to
+  2 m (`AIR_VENT_TOP`, 0 at `d` = 0), the roof following it at the same height above the floor,
+  and the
+  duct opens where the ramp ends. Outside, a 2.5 m ledge at the outlet's height (`AIR_VENT_LEDGE`;
+  1 m put the hands at the drop with the knees still at the outlet, the robot being ~1 m long on
+  all fours) is room to stand up, over an updraft through a grate in its floor (`AirLiftActor`):
+  while the base is over the ledge and below standing height it is pushed up by up to half
+  (`d` = 0) to 80% (`d` = 1) of the robot's weight (`AIR_VENT_LIFT_SHARE`), all of it on hands and knees and fading to nothing standing, so it helps the
+  robot up but never floats it. When rendering, air streaks rise from the grate and fade: faint,
+  drifting at 0.8 m/s while idle, rushing up at 6 m/s, brighter and stretched like motion blur at
+  full lift, easing between the two. Then the floor drops the ramp's rise back to the inlet's level onto an
+  `EXIT_RUNOUT` landing, so the module ends at the height it began (from 2026-10-18; before, a
+  run-out 0.6 m longer than `EXIT_RUNOUT` stayed at the raised height). Under
   a ceiling at most 1.22 m above the floor (`TerminationCfg.crawl_ceiling_clearance`; tunnel
   roofs are 1.25 m or more, so nothing else changes) and for 60 steps after, the height check
   allows the torso down to 0.24 m (`crawl_bad_height_scale` 0.25) and the tilt check up to
@@ -589,6 +723,18 @@ module of the course is then at exactly that difficulty.
   action range allows; shins and forearms on the floor) holds at 0.31 m and an upright of
   −0.16, which the earlier 0.285 m and −0.17 left no room to rock in. The arms
   are being strengthened a step per run (see Arm strength) for the hand support a crawl needs.
+  It looks like a film's air duct (from 2026-10-18): galvanised panels (`DuctMetal`) with a seam
+  flange every ~0.6 m, 14 cm door frames round the inlet and the outlet, and the outlet's
+  louvred grille cover, closed at the start, which swings up on its top hinge over 0.6 s once
+  the robot is within 1 m of it (`GrilleActor`, `AIR_VENT_GRILLE_TRIGGER`), to 10° past upright
+  for headroom right outside. It is a mocap body: decoration plus an invisible panel nothing
+  collides with, a ceiling the upward scan sees and the ground scan reads through, so its foot,
+  at the duct's height, reads as the roof going on a little past the outlet. The right-hand walls are glass in a metal frame
+  (`AIR_VENT_GLASS_RGBA`), so a side camera sees the crawl. The duct's walls, the glass and the
+  walls across the floor collide but are not `Box.scanned`: in the decoration's geom group,
+  every ray passes through them, so the scan reads floor under a roof instead of walls 1-1.7 m
+  tall beside the robot, far past anything it trained on. The cover, flanges, frames and rims
+  are decoration only.
 
 How moving terrain fits in without changing the observation:
 
@@ -983,7 +1129,10 @@ For a wall-clock budget, add `--hours 10` and use a sufficiently large step ceil
 (for example `--timesteps 1000000000`). The first limit reached stops training.
 The timer includes initial and periodic evaluation; an in-progress PPO update or
 evaluation can finish after the deadline, followed by final evaluation and saving.
-Normal deadline completion writes `final.zip` and `final.state.json`.
+Normal deadline completion writes `final.zip` and `final.state.json`. Ctrl+C writes
+`interrupted.zip` with its `.state.json` too: the worker processes ignore it, and the main
+process collects the step they were answering before asking for their levels (before, the
+workers died with it, and `procedural_0.0.5` and `0.0.8` lost their curriculum state).
 Training also saves `checkpoint_<timesteps>_steps.zip` every ten minutes of
 wall-clock time, with matching `.state.json` curriculum-state files. Saves happen
 at the next training step after the interval, so a long evaluation or update can

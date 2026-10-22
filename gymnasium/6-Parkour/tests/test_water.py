@@ -42,7 +42,7 @@ def wade(env: ParkourEnv, into: float = 1.2) -> None:
 
 def test_water_tank_is_in_the_training_mix():
     assert "water_tank" in MODULES and "water_tank" in DEFAULT_SKILLS  # in the mix since 2026-10-17
-    assert tasks.parkour_cfg().terrain.params["skill_weights"]["water_tank"] == 0.3
+    assert tasks.parkour_cfg().terrain.params["skill_weights"]["water_tank"] == 0.5
     tanks = 0
     for seed in range(20):
         course = make_parkour(np.random.default_rng(seed), difficulty=1.0, num_modules=8)
@@ -258,7 +258,9 @@ def test_water_physics_off_or_dry_courses_leave_forces_untouched():
         np.testing.assert_array_equal(env.data.xfrc_applied, 0.0)
     finally:
         env.close()
-    env = ParkourEnv(tasks.parkour_cfg())
+    cfg = tasks.parkour_cfg()
+    cfg.terrain.params = {**cfg.terrain.params, "skills": ("run", "hurdle", "gap")}  # a dry course, whatever the mix
+    env = ParkourEnv(cfg)
     try:
         env.reset(seed=0)
         assert env._water is None and not env.terrain.water

@@ -44,6 +44,10 @@ SHARED_ASSETS = """
          scene like the ice. Only the icy slide's ice (and the water tank's surface) reflect. -->
     <texture name="MetalTex" type="cube" builtin="flat" width="128" height="128" rgb1="0.5 0.51 0.54" rgb2="0.5 0.51 0.54"/>
     <material name="Metal" texture="MetalTex" specular="0.35" shininess="0.35"/>
+    <!-- The air vent's galvanised sheet metal: pale steel in 1 m panels with darker seams, shinier
+         than Metal but, like it, never reflective. -->
+    <texture name="DuctTex" type="2d" builtin="flat" width="256" height="256" rgb1="0.72 0.75 0.78" rgb2="0.72 0.75 0.78" mark="edge" markrgb="0.42 0.44 0.47" random="0.02"/>
+    <material name="DuctMetal" texture="DuctTex" texrepeat="1 1" texuniform="true" specular="0.7" shininess="0.6"/>
     <texture name="PlatformTex" type="2d" builtin="checker" rgb1="0.15 0.2 0.5" rgb2="0.15 0.2 0.5" width="300" height="300" mark="edge" markrgb="1 1 1"/>
     <material name="PlatformMat" texture="PlatformTex" texrepeat="1 1" texuniform="true" specular="0.1" shininess="0.1"/>
     <material name="geom" rgba="0.8 0.6 .4 1"/>
