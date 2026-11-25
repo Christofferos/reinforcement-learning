@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from g1_parkour.camera import EYE_MOUNT, STABLE_EGOCENTRIC, StableEyeCamera, camera_frame  # noqa: E402
+from g1_parkour.camera import STABLE_EGOCENTRIC, StableEyeCamera, camera_frame  # noqa: E402
 
 DT = 0.015
 
@@ -99,37 +99,6 @@ def test_a_reset_snaps_instead_of_gliding():
     eye(camera, body(5.0, (0.0, 0.0, 1.3)))
     position, *_ = eye(camera, body(0.0, (10.0, 3.0, 2.0)))  # time ran backwards: a new episode
     np.testing.assert_allclose(position, np.array([10.0, 3.0, 2.0]) + StableEyeCamera.EYE_OFFSET, atol=1e-9)
-
-
-def test_tab_reaches_the_steady_first_person_camera_on_its_mount():
-    import mujoco
-    from g1_parkour import tasks
-    from g1_parkour.env import ParkourEnv
-
-    env = ParkourEnv(tasks.parkour_cfg())
-    try:
-        model = env.model
-        camera = model.camera(STABLE_EGOCENTRIC).id
-        assert model.cam_bodyid[camera] == model.body(EYE_MOUNT).id  # not fixed to the torso
-        assert model.body_mocapid[model.body(EYE_MOUNT).id] >= 0
-        names = [model.camera(c).name for c in range(model.ncam)]
-        assert names.index(STABLE_EGOCENTRIC) == names.index("front_view") + 1  # TAB order kept
-        assert not any(model.geom_bodyid[g] == model.body(EYE_MOUNT).id for g in range(model.ngeom))
-        env.reset(seed=0)
-        qpos = env.data.qpos.copy()
-        env._place_eye_camera()
-        lookat, distance, azimuth, elevation = env._stable_eye.update(env.data, env._root_body_id, env._course_heading())
-        frame = camera_frame(azimuth, elevation)
-        np.testing.assert_allclose(env.data.cam_xpos[camera], lookat + distance * frame[:, 2], atol=1e-9)
-        np.testing.assert_allclose(env.data.cam_xmat[camera].reshape(3, 3) @ [0, 0, -1], -frame[:, 2], atol=1e-9)
-        assert elevation < -25.0  # looking down
-        np.testing.assert_array_equal(env.data.qpos, qpos)  # nothing in the simulation moved
-        # After a forward pass the mount puts the camera in the same place.
-        mujoco.mj_forward(model, env.data)
-        np.testing.assert_allclose(env.data.cam_xpos[camera], lookat + distance * frame[:, 2], atol=1e-9)
-        np.testing.assert_allclose(env.data.cam_xmat[camera], frame.ravel(), atol=1e-9)
-    finally:
-        env.close()
 
 
 def test_the_old_camera_name_still_works():

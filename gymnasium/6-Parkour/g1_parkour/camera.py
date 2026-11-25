@@ -199,3 +199,65 @@ class StableEyeCamera:
         az, el = np.radians(azimuth), np.radians(elevation)
         look = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
         return self.eye + self.LOOK_DISTANCE * look, self.LOOK_DISTANCE, float(azimuth), float(elevation)
+
+
+def segment_hits_box(start, end, center, half) -> bool:
+    """Whether the segment from ``start`` to ``end`` passes through the axis-aligned box at
+    ``center`` with half extents ``half`` (the slab test)."""
+    start, direction = np.asarray(start, float), np.asarray(end, float) - np.asarray(start, float)
+    low, high = np.asarray(center, float) - half, np.asarray(center, float) + half
+    near, far = 0.0, 1.0
+    for axis in range(3):
+        if abs(direction[axis]) < 1e-12:
+            if not low[axis] <= start[axis] <= high[axis]:
+                return False
+            continue
+        t0, t1 = sorted(((low[axis] - start[axis]) / direction[axis], (high[axis] - start[axis]) / direction[axis]))
+        near, far = max(near, t0), min(far, t1)
+        if near > far:
+            return False
+    return True
+
+
+class WallFade:
+    """See the robot through a wall run's wall (the user, 2026-11-22): render-only. Each frame,
+    a wall standing between the camera and the robot's pelvis or head, the wall's box and its
+    brick and graffiti skin, draws at ``ALPHA``; otherwise as built. A skin plane takes its colour
+    from its material while its own rgba is MuJoCo's default, so it is given the material's
+    colour with the alpha changed."""
+
+    ALPHA = 0.25
+    PARTS = ("wall_run_wall_", "wall_run_brick", "wall_run_art_")
+    """A wall's geoms, each name ending in the module's index: the box, then its skin."""
+
+    def __init__(self, model) -> None:
+        import mujoco
+
+        self.model = model
+        walls: dict[str, list[int]] = {}
+        for geom in range(model.ngeom):
+            name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or ""
+            if name.startswith(self.PARTS):
+                walls.setdefault(name.rsplit("_", 1)[1], []).append(geom)
+        default = np.array([0.5, 0.5, 0.5, 1.0])
+        self.walls = []
+        """(box geom, its geoms, their opaque rgba) per wall with a box."""
+        for geoms in walls.values():
+            box = next((g for g in geoms if mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g).startswith(self.PARTS[0])), None)
+            if box is None:
+                continue
+            opaque = [model.mat_rgba[model.geom_matid[g]].copy()
+                      if model.geom_matid[g] >= 0 and np.allclose(model.geom_rgba[g], default)
+                      else model.geom_rgba[g].copy() for g in geoms]
+            self.walls.append((box, geoms, opaque))
+
+    def update(self, data, eye, targets) -> list[bool]:
+        """Fade each wall between ``eye`` and any of ``targets``; returns which were faded."""
+        faded = []
+        for box, geoms, opaque in self.walls:
+            between = any(segment_hits_box(eye, target, data.geom_xpos[box], self.model.geom_size[box])
+                          for target in targets)
+            for geom, rgba in zip(geoms, opaque):
+                self.model.geom_rgba[geom] = (*rgba[:3], self.ALPHA if between else rgba[3])
+            faded.append(between)
+        return faded

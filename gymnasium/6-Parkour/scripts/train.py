@@ -33,12 +33,47 @@ from stable_baselines3.common.logger import configure
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from g1_parkour import tasks  # noqa: E402,F401
+from g1_parkour.checkpoints import match_action_scale, normalizer_path, run_config  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 TERMINATION_REASONS = (
     "bad_orientation", "bad_height", "stall", "goal", "timeout", "fell_off_course",
     "out_of_bounds", "too_slow",
 )
+TASK_DEFAULTS = {
+    # A new skill, a little more exploration than Procedural's (std ~0.33 under 0.35, entropy
+    # 0.001 in its runs), not much: the ledge's 0.6 noise scale (skill_action_noise) puts an arm's
+    # target noise at ~0.13 rad, 1.2x Procedural's on its hurdles and climbs. Climb ran at entropy
+    # 0.005 under a 0.5 ceiling until 2026-10-28: climb_0.0.1's std sat at the ceiling and it still
+    # learned to wait (a reward problem), and climb_0.0.2's reached it in 45 min, its arms' targets
+    # jittering ~0.26 rad a step while holding the body up (79% of episodes fell). The papers' 0.005-
+    # 0.01 entropy with a 1.0 initial std is for training from scratch, where the std must not
+    # collapse early; this resumes a trained walker.
+    "Climb": {"max_std": 0.4, "ent_coef": 0.002},
+    # The last stride's recorded push taught from wall_run_0.0.17 (2026-11-25): 0.0.16, paid only
+    # for tracking its joints, never made it in 8 h, and given its actions to the lift-off finished
+    # the run 4-8/8. 2: the labelled steps are 2-3% of a batch, and the loss averages over them alone.
+    "WallRun": {"motion_coef": 2.0},
+}
+"""Per-task flag defaults; a flag given on the command line still wins."""
+TASK_START_STD = {"Climb": 0.4}
+"""The action std a policy resumed from another task's checkpoint starts at (``--reset-std``
+when not given): Climb from a Procedural checkpoint. A Climb checkpoint keeps its own."""
+
+
+def parse_with_task_defaults(parser, argv=None):
+    """Parse ``argv`` with the task's ``TASK_DEFAULTS`` in place of the parser's own."""
+    known, _ = parser.parse_known_args(argv)
+    parser.set_defaults(**TASK_DEFAULTS.get(known.task, {}))
+    return parser.parse_args(argv)
+
+
+def start_std(task: str, resume: str | None, reset_std: float | None) -> float | None:
+    """The std to reset a resumed policy to: ``reset_std`` if given, else ``TASK_START_STD`` when
+    the checkpoint was trained on another task, else None (keep its own)."""
+    if reset_std is not None or not resume:
+        return reset_std
+    return TASK_START_STD.get(task) if checkpoint_task(resume) not in (None, task) else None
 
 
 def evaluate_progress(model, env, episodes: int = 20) -> dict:
@@ -77,10 +112,12 @@ def evaluate_progress(model, env, episodes: int = 20) -> dict:
     return stats
 
 
-def normalizer_path(checkpoint) -> Path:
-    """Observation/reward running statistics stored next to a ``.zip`` checkpoint."""
-    checkpoint = Path(checkpoint)
-    return checkpoint.with_name(checkpoint.stem + ".vecnormalize.pkl")
+def load_return_stats(checkpoint):
+    """The running return statistics (``VecNormalize.ret_rms``) saved with a ``.zip`` checkpoint."""
+    import pickle
+
+    with normalizer_path(checkpoint).open("rb") as handle:
+        return pickle.load(handle).ret_rms
 
 
 def state_path(checkpoint) -> Path:
@@ -112,6 +149,16 @@ def adopt_constant_inputs(model, normalizer, threshold: float = 1e-4) -> list[in
         for layer in _first_layers(model):
             layer.weight[:, indices] = 0.0
     return indices.tolist()
+
+
+def reset_action_std(model, std: float) -> None:
+    """Set every action's std of a resumed policy to ``std``: a policy fine-tuned for a new skill
+    explores at its old, narrowed noise otherwise (procedural_0.0.14 had shrunk to ~0.28), and a
+    higher ``max_std`` only lifts the ceiling."""
+    import torch as th
+
+    with th.no_grad():
+        model.policy.log_std.fill_(float(np.log(std)))
 
 
 def _first_layers(model):
@@ -183,10 +230,8 @@ def finish_pending_step(env) -> None:
 
 def checkpoint_task(checkpoint) -> str | None:
     """Task the run that saved ``checkpoint`` trained on, from its ``run_config.json``; None if unknown."""
-    path = Path(checkpoint).parent / "run_config.json"
-    if not path.exists():
-        return None
-    return json.loads(path.read_text()).get("arguments", {}).get("task")
+    config = run_config(checkpoint)
+    return None if config is None else config.get("arguments", {}).get("task")
 
 
 def restore_difficulties(env, checkpoint, num_envs: int, task: str | None = None) -> list[float] | None:
@@ -210,6 +255,23 @@ def restore_difficulties(env, checkpoint, num_envs: int, task: str | None = None
         # hiding its later curriculum changes from get_attr.
         env.env_method("set_difficulty", difficulty, indices=index)
     return difficulties
+
+
+def format_levels(state) -> str:
+    """A curriculum state (``ParkourEnv.curriculum_state``) one line per module and measure:
+    ``air_vent d=1.00`` (its difficulty level), then ``air_vent s=4.40`` (its speed level, m/s)
+    where it has one (the user, 2026-11-19: one dict on one line was unreadable); a one-level
+    state as ``d=0.50``."""
+    if not isinstance(state, dict):
+        return f"d={float(state):.2f}"
+    lines = []
+    for skill, level in state.items():
+        if skill.startswith("speed:"):
+            continue
+        lines.append(f"{skill} d={level:.2f}")
+        if f"speed:{skill}" in state:
+            lines.append(f"{skill} s={state[f'speed:{skill}']:.2f}")
+    return "\n".join(lines)
 
 
 def save_checkpoint(model, model_dir: Path, name: str) -> None:
@@ -266,7 +328,10 @@ class ProgressCallback(BaseCallback):
                 self.logger.record(f"eval/{key}", value)
         for reason in TERMINATION_REASONS:
             self.logger.record(f"eval/end_{reason}", stats["endings"].get(reason, 0) / 20)
-        print(f"fixed-course evaluation: {stats}", flush=True)
+        summary = {key: value for key, value in stats.items() if key != "skill_difficulty"}
+        print(f"fixed-course evaluation: {summary}", flush=True)
+        if "skill_difficulty" in stats:
+            print(format_levels(stats["skill_difficulty"]), flush=True)
 
     def _on_step(self) -> bool:
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -291,10 +356,17 @@ class ProgressCallback(BaseCallback):
             return
         for key in ("course_completion", "difficulty", "is_success"):
             self.logger.record(f"progress/{key}", float(np.mean([info[key] for info in self.episodes])))
-        for key in ("avg_speed", "avg_height", "pace", "speed_covered"):
+        for key in ("avg_speed", "avg_height", "climb_stage_frontier", "grip_share", "knee_up"):
             values = [info[key] for info in self.episodes if key in info]
             if values:
                 self.logger.record(f"progress/{key}", float(np.mean(values)))
+        # The knee ratchet's best per climb, by where the climb started (a stage, or run_in).
+        knee_up = {}
+        for info in self.episodes:
+            if "knee_up" in info:
+                knee_up.setdefault(info["knee_up_from"], []).append(info["knee_up"])
+        for start, values in knee_up.items():
+            self.logger.record(f"knee_up/{start}", float(np.mean(values)))
         # Per-skill runs: each skill's mean level, and the share of its modules passed.
         # skill_pass_rate is at the skills' levels (what promotion counts); review and preview
         # modules (easier and harder practice) have their own sections.
@@ -368,6 +440,13 @@ def build_algo(name: str):
 
 
 def main() -> None:
+    import signal
+
+    # A run started in the background (nohup ... &) inherits SIGINT ignored, so kill -INT did
+    # nothing to procedural_0.0.26 (2026-11-18): Python's own handler back, so it saves
+    # interrupted.zip as Ctrl+C does, and SIGTERM (a plain kill) the same way.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("task", help="registered task id, see scripts/list_envs.py")
     parser.add_argument("--algo", default="PPO")
@@ -395,6 +474,10 @@ def main() -> None:
                         help="ceiling on the PPO action std, also applied to a resumed policy before its first "
                              "rollout (actions are clipped to [-1, 1]; rough_0.0.2's std drifted to 2.32 without one, "
                              "and procedural_0.0.3-0.0.4 sat at a 0.5 ceiling throughout)")
+    parser.add_argument("--reset-std", type=float, default=None,
+                        help="set a resumed policy's action std to this before its first rollout, to explore "
+                             "a new skill (at most --max-std); the entropy bonus then decides where it goes. "
+                             "Climb resumed from another task's checkpoint starts at 0.4 without it")
     parser.add_argument("--symmetry", choices=("loss", "augment", "both", "none"), default="both",
                         help="left/right mirror symmetry for PPO: a mirror loss on the policy mean (loss), "
                              "mirrored minibatch copies with a mirror-symmetric action std (augment), "
@@ -408,10 +491,39 @@ def main() -> None:
                         help="weight of the mirror loss for --symmetry loss/both")
     parser.add_argument("--normalize", action=argparse.BooleanOptionalAction, default=True,
                         help="wrap training in VecNormalize (running observation/reward normalisation, saved with each checkpoint)")
+    parser.add_argument("--reward-norm-from", default=None, metavar="CHECKPOINT",
+                        help="with --resume, take the reward normalisation (the running return statistics) from this "
+                             ".zip checkpoint's .vecnormalize.pkl instead, keeping --resume's observation statistics. "
+                             "climb_0.0.7's return std grew 674 -> 880 on episodes spawned inside the floor, "
+                             "shrinking every other reward ~24%%")
+    parser.add_argument("--distill-from", default=None, nargs="+", metavar="CHECKPOINT",
+                        help="PPO: specialists' .zip checkpoints (each with its .vecnormalize.pkl) whose action means this "
+                             "policy's are pulled toward on the modules of the skills each one's run trained (its "
+                             "run_config.json; Climb's ledge, CatLeap's cat leap), at --distill-coef times their mean "
+                             "squared distance. They label the states this policy visits (DAgger) while PPO keeps training "
+                             "everywhere (kickstarting), so the other skills stay in practice. See g1_parkour/distill.py")
+    parser.add_argument("--distill-coef", type=float, nargs="+", default=[1.0],
+                        help="weight of the distillation loss, an MSE on action means like the mirror loss (default 1.0); "
+                             "one value for every teacher, or one per --distill-from checkpoint in its order "
+                             "(e.g. --distill-coef 3 6 5) to pull harder on some modules than others")
+    parser.add_argument("--retain-coef", type=float, default=0.0,
+                        help="with --resume: weight of the same loss toward the resumed checkpoint's own action means on "
+                             "every step --distill-from leaves unlabelled (all of them without it), to hold what it could "
+                             "do while it learns (Progress & Compress); 0 (default) leaves the old skills to PPO's practice")
+    parser.add_argument("--retain-from", default=None, metavar="CHECKPOINT",
+                        help="the checkpoint --retain-coef holds the policy to instead of --resume's: the one whose "
+                             "skills to keep when resuming a run that has already drifted from it")
+    parser.add_argument("--retain-skip", nargs="+", default=(), metavar="SKILL",
+                        help="with --retain-coef: modules of these skills the retention teacher leaves unlabelled, so a "
+                             "skill being retrained is not held to the old checkpoint's way of doing it")
+    parser.add_argument("--motion-coef", type=float, default=0.0,
+                        help="PPO: weight of a recorded move's actions as labels after a start along it "
+                             "(info['motion_action'], scripts/make_step_motions.py TAUGHT_UNTIL), in the --distill-coef "
+                             "loss; 0 leaves them out. WallRun's default is 2: the last stride's push")
     parser.add_argument("--eval-every", type=int, default=1_000_000)
     parser.add_argument("--hours", type=float, default=None,
                         help="stop after this many wall-clock hours and save final.zip; timesteps is still an upper limit")
-    args = parser.parse_args()
+    args = parse_with_task_defaults(parser)
     if args.num_envs < 1 or args.timesteps < 1 or args.eval_every < 1:
         parser.error("environment count and step intervals must be positive")
     if not 0 < args.gamma < 1 or args.learning_rate <= 0 or args.target_kl <= 0:
@@ -431,6 +543,27 @@ def main() -> None:
         parser.error("symmetry coefficient must be finite and non-negative")
     if not np.isfinite(args.bounds_coef) or args.bounds_coef < 0:
         parser.error("bounds coefficient must be finite and non-negative")
+    if args.reset_std is not None and not (args.resume and args.algo == "PPO" and 0 < args.reset_std <= args.max_std):
+        parser.error("--reset-std needs a resumed PPO policy and a std above 0, at most --max-std")
+    if args.reward_norm_from is not None:
+        if not (args.resume and args.normalize and normalizer_path(args.resume).exists()):
+            parser.error("--reward-norm-from needs --resume with normalisation statistics and --normalize")
+        if not normalizer_path(args.reward_norm_from).exists():
+            parser.error(f"--reward-norm-from: no {normalizer_path(args.reward_norm_from)}")
+    if not all(np.isfinite(c) and c >= 0 for c in (*args.distill_coef, args.retain_coef)):
+        parser.error("distillation and retention coefficients must be finite and non-negative")
+    if len(args.distill_coef) > 1 and len(args.distill_coef) != len(args.distill_from or ()):
+        parser.error(f"--distill-coef: one value, or one per --distill-from checkpoint ({len(args.distill_from or ())})")
+    if args.distill_from is not None:
+        for checkpoint in args.distill_from:
+            if args.algo != "PPO" or not Path(checkpoint).exists():
+                parser.error(f"--distill-from needs PPO and existing .zip checkpoints ({checkpoint})")
+            if not normalizer_path(checkpoint).exists():
+                parser.error(f"--distill-from: no {normalizer_path(checkpoint)} (the teacher reads its own statistics)")
+    if args.retain_coef and not (args.resume and args.algo == "PPO"):
+        parser.error("--retain-coef needs a resumed PPO policy")
+    if args.retain_from is not None and not (args.retain_coef and Path(args.retain_from).exists()):
+        parser.error("--retain-from needs --retain-coef and an existing .zip checkpoint")
 
     from stable_baselines3.common.env_util import make_vec_env
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
@@ -443,12 +576,17 @@ def main() -> None:
     model_dir.mkdir(parents=True, exist_ok=False)
 
     vec_cls = SubprocVecEnv if args.subproc and args.num_envs > 1 else DummyVecEnv
+    env_kwargs = {}
+    if args.distill_from:
+        # Taught modules train at distill.TAUGHT_ACTION_NOISE unless the task sets their scale.
+        from g1_parkour.distill import with_taught_action_noise
+        env_kwargs["cfg"] = with_taught_action_noise(tasks.TASKS[args.task](), args.distill_from)
     env = make_vec_env(
         args.task,
         n_envs=args.num_envs,
         seed=args.seed,
         vec_env_cls=vec_cls,
-        env_kwargs={},
+        env_kwargs=env_kwargs,
         # Workers ignore Ctrl+C so the main process can still read their levels when it saves;
         # in-process environments must not, or Ctrl+C would stop nothing.
         wrapper_class=ignore_interrupts if vec_cls is SubprocVecEnv else None,
@@ -459,6 +597,10 @@ def main() -> None:
             env = VecNormalize.load(str(stats_path), env)
             env.training = True
             print(f"restored normalisation statistics from {stats_path}")
+            if args.reward_norm_from:
+                env.ret_rms = load_return_stats(args.reward_norm_from)
+                print(f"reward normalisation from {normalizer_path(args.reward_norm_from)}: "
+                      f"return std {np.sqrt(env.ret_rms.var).item():.1f}")
         else:
             # Wide reward clip so the waypoint/goal bonuses survive return scaling.
             env = VecNormalize(env, norm_obs=True, norm_reward=True, clip_obs=10.0,
@@ -467,6 +609,20 @@ def main() -> None:
     eval_cfg.terrain.curriculum = False
     eval_cfg.terrain.resample_every_n_resets = 1
     eval_env = ParkourEnv(eval_cfg)
+    teacher = retain_teacher = None
+    if args.distill_from or args.retain_coef:
+        from g1_parkour.distill import Teacher, make_teacher
+    if args.distill_from:
+        # One value: the loss's coefficient, every teacher's rows at weight 1. One per teacher: each
+        # one's rows weighted by its value under a coefficient of 1 (distill.Teacher.weight).
+        per_teacher = len(args.distill_coef) > 1
+        teacher = make_teacher(args.distill_from, eval_env, weights=args.distill_coef if per_teacher else None)
+        print(f"distilling from {', '.join(args.distill_from)}: their action means label {teacher.labels}"
+              + (", rescaled to this task's action scales" if teacher.rescaled else ""))
+    if args.retain_coef:
+        retain_teacher = Teacher(args.retain_from or args.resume, eval_env, skills=None, skip=tuple(args.retain_skip))
+        print(f"retaining {args.retain_from or args.resume}: its action means label every step the teacher leaves"
+              + (f" but on {', '.join(args.retain_skip)} modules" if args.retain_skip else ""))
     config = {"arguments": vars(args), "environment": asdict(env.get_attr("cfg")[0]),
               "log_directory": str(run_log_dir)}
     (model_dir / "run_config.json").write_text(json.dumps(config, indent=2, default=lambda value: value.tolist()))
@@ -479,7 +635,9 @@ def main() -> None:
                        ent_coef=args.ent_coef, symmetry=args.symmetry, symmetry_coef=args.symmetry_coef,
                        max_std=args.max_std, bounds_coef=args.bounds_coef,
                        mirror=(eval_env.observation_mirror(), eval_env.action_mirror())
-                       if args.symmetry != "none" else None)
+                       if args.symmetry != "none" else None,
+                       teacher=teacher, distill_coef=(1.0 if per_teacher else args.distill_coef[0]) if teacher is not None else 0.0,
+                       retain_teacher=retain_teacher, retain_coef=args.retain_coef, motion_coef=args.motion_coef)
         if not args.resume:
             options["policy_kwargs"] = {
                 "net_arch": args.policy_hidden_sizes or [256, 256],
@@ -490,10 +648,21 @@ def main() -> None:
         model.ep_info_buffer = deque(maxlen=model._stats_window_size)
         model.ep_success_buffer = deque(maxlen=model._stats_window_size)
         print(f"resumed from {args.resume}")
+        rescaled = match_action_scale(model, args.resume, eval_env)
+        if rescaled:
+            print("rescaled policy outputs to this task's action scales (targets unchanged): "
+                  + ", ".join(f"#{i} {old:g} -> {new:g}" for i, old, new in rescaled))
+        std = start_std(args.task, args.resume, args.reset_std)
+        if std is not None:
+            reset_action_std(model, min(std, args.max_std))
+            print(f"action std reset to {min(std, args.max_std):g}")
         difficulties = restore_difficulties(env, args.resume, args.num_envs, task=args.task)
         resumed_task = checkpoint_task(args.resume)
         if difficulties is not None:
-            print(f"restored terrain difficulties: {difficulties}")
+            from g1_parkour.env import mean_curriculum_state
+
+            print("restored terrain difficulties (the workers' mean):\n"
+                  + format_levels(mean_curriculum_state(env.env_method("curriculum_state"))))
             if not isinstance(difficulties[0], dict) and isinstance(env.env_method("curriculum_state", indices=0)[0], dict):
                 print("one-level checkpoint into per-skill levels: every skill starts at its worker's saved level")
         elif resumed_task not in (None, args.task):
@@ -511,7 +680,7 @@ def main() -> None:
     else:
         model = algo("MlpPolicy", env, verbose=1, seed=args.seed, tensorboard_log=str(log_dir), **options)
     model.set_logger(configure(str(run_log_dir), ["stdout", "csv", "json", "tensorboard"]))
-    print(f"training options: { {key: value for key, value in options.items() if key != 'mirror'} }")
+    print(f"training options: { {key: value for key, value in options.items() if key not in ('mirror', 'teacher', 'retain_teacher')} }")
     print(f"monitor with TensorBoard: {sys.executable} -m tensorboard.main --logdir {log_dir}")
 
     metrics = ProgressCallback(model_dir, eval_env, args.eval_every, args.hours)

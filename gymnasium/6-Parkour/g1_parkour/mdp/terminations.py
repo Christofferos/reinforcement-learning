@@ -35,6 +35,12 @@ class TerminationCfg:
     crawl_orientation_limit: float | None = None
     """Replaces ``orientation_limit`` under a crawl-height ceiling (on hands and knees the torso
     is about horizontal, upright 0); None leaves it."""
+    climb_bad_height_scale: float | None = None
+    """Replaces the height scale while on a ledge module (an actor's ``relaxes_posture``), not
+    after it: mid-mantle the hips cross the edge 0.17-0.21 m above the top with the legs still
+    hanging, and the terrain below the root turns from the floor to the top. climb_0.0.2's
+    plant, press, support and leg_up starts all ended there at a crawl's 0.24 m. None keeps
+    the crawl scale on a ledge too."""
     bad_orientation: bool = True
     recovery_grace_steps: int = 0
     """Consecutive unhealthy steps tolerated before a height or tilt termination."""
@@ -50,6 +56,13 @@ class TerminationCfg:
     stall_steps: int = 250
     stall_distance: float = 0.5
     """Terminate if the robot has not closed this much distance in ``stall_steps``."""
+    ledge_touch_steps: int | None = None
+    """A stall once this many steps pass at a ledge's wall, the lower body below its edge, with no
+    hand or forearm on its top (``LedgeActor.terminates``); None never."""
+    climb_stall_steps: int | None = None
+    """A stall once this many steps pass at a ledge's wall, its top the active waypoint, without
+    a new best height of the lower body (``ledge_ratchet``'s, short of its goal) or a new best
+    pose score (``stage_pose``'s, closer to the next stage pose); None never."""
 
 
 def check(

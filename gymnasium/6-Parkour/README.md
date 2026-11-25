@@ -80,6 +80,565 @@ python -m tensorboard.main --logdir logs --host 127.0.0.1 --port 6007
 python scripts/play.py Procedural --checkpoint models/procedural_0.0.3/final.zip --skills water_tank
 ```
 
+### Edit a Climb stage pose by hand
+
+`scripts/edit_climb_pose.py` moves a stage pose (`CLIMB_STAGES` in `g1_parkour/climb_starts.py`)
+into MuJoCo's viewer and back. The scene is generated at reset, so export it first:
+
+```bash
+python scripts/edit_climb_pose.py export jump --rise 1.0
+# prints: python -m mujoco.viewer --mjcf=/tmp/.../edit_jump_1.0.xml  -> run it
+```
+
+In the viewer:
+
+1. Press **Space** to pause, then **Simulation → Key 0 → Load key**. Optionally turn off
+   **Physics → Disable flags → Gravity**.
+2. Adjust joints with the **Joint** sliders (right panel, paused only). Double-click a body, then
+   Ctrl + right-drag moves and Ctrl + left-drag rotates the whole robot.
+3. Click **Copy pose** (**Copy state** in newer MuJoCo) to copy the `<key qpos=… qvel=…/>`.
+
+Back in the terminal:
+
+```bash
+pbpaste | python scripts/edit_climb_pose.py import jump --rise 1.0
+```
+
+It prints a `_stage(...)` entry relative to the ledge to paste into `CLIMB_STAGES`, with how far
+the pose drifts in 1 s held rigid and the three joints nearest their torque limit. Add
+`--keep-velocity` for poses in motion (`run`); otherwise the velocities are zeroed. Use the same
+`--rise` for export and import; per-height poses (`crouch`, `run`, `takeoff`) need one round trip
+per height.
+
+### Distil the Climb specialist into Procedural
+
+The ledge is trained alone in the `Climb` task (`tasks.climb_cfg`; from 2026-10-27) and taught to
+the main policy by distillation (from `procedural_0.0.16`, 2026-11-10):
+
+```bash
+caffeinate -i python scripts/train.py Procedural --resume models/procedural_0.0.14/final.zip \
+  --run-name procedural_0.0.16 --distill-from models/climb_0.0.21/final.zip --retain-coef 3.0 \
+  --ent-coef 0.001 --hours 10
+```
+
+How it works (`g1_parkour/distill.py`, `symmetric_ppo.SymmetricPPO`):
+
+- The student (the resumed Procedural policy) runs its own courses, with ledges in the mix
+  (`parkour_cfg`: weight 2.0, starting at the task level 0.05 like any new skill, last in a course
+  below level 0.5, reviewed by failure).
+  Its PPO training is unchanged on every module, so the old skills stay in practice; a quarter of
+  the episodes on a ledge course start from a Climb stage pose, so the student is labelled deep in
+  the climb from the first rollouts (`EventCfg.climb_stage_share`).
+- The teacher (`--distill-from`, a frozen Climb checkpoint) labels every rollout step on a ledge
+  module (`info["module_skill"]`, the skills its `run_config.json` names) with its own action
+  means, reading the raw observation through its own `.vecnormalize.pkl`. The states are the
+  student's (DAgger: Ross et al. 2011), the labels the teacher's. `--distill-coef` (1.0) times the
+  mean squared distance of the student's means from them, over the labelled steps, joins the PPO
+  loss like the mirror loss, so the student keeps learning from the reward too (kickstarting:
+  Schmitt et al. 2018). Robot Parkour Learning (Zhuang et al., CoRL 2023) built its generalist
+  from per-obstacle specialists the same way.
+- Both tasks apply the same ledge rules (`tasks.ledge_rules`): the scan rays 0.5 m higher, hands
+  that grip the top, Climb's ledge rewards and endings. Checked before the first run: on
+  Procedural courses of one ledge `climb_0.0.21` climbs 39/40 at 0.75 m and 37/40 at 1.45 m, as in
+  Climb; `procedural_0.0.14` stalls on all 40. On its old courses the lifted scan changes 0.2% of
+  `procedural_0.0.14`'s readings (a fallen or crouched torso near a wall) and no result (26/40
+  goals with and without, the same modules passed).
+- `--retain-coef` (0 by default) adds the same loss toward the resumed checkpoint's own means on
+  the steps the teacher leaves (Progress & Compress, Schwarz et al. 2018). Nine-minute smoke runs
+  before `procedural_0.0.16` (40 ledge-free courses at 0.0.14's levels, 26/40 for 0.0.14 itself):
+  `--distill-coef 10` wrecked the old skills at once (2/40, 26 falls, runs 17/21) while closing the
+  ledge gap three times faster; coefficient 1 alone dipped to 20/40 (stairs up 3/8) and with
+  `--retain-coef 1.0` 19/40 with the modules themselves near their old rates (stairs up 7/8, runs
+  30/32) and the ledge gap closing as fast (0.39 -> 0.20), the retention loss itself 0.01-0.025;
+  the same nine minutes without a teacher held 25/40, so the dip is the teacher's doing. The first
+  run (`procedural_0.0.16`, 2026-11-11) keeps coefficient 1 with the retention teacher at 3.0, a
+  stiffer spring on the old skills; the retention sweep is its first gate.
+
+`procedural_0.0.16` (2026-11-11, ~59M steps) kept its old skills (29/40 ledge-free courses against
+0.0.14's 26/40) and climbed from the stage poses (jump 90%, push_up 64%), but never from a run-up
+(0/40 at 0.55-1.45 m), and its speed levels sank (stairs up 1.34 -> 0.62 m/s, climb 1.11 -> 0.75,
+the ledge's run-up to the 0.5 m/s floor). From `procedural_0.0.17`:
+
+- The teacher labels a ledge only once its wall is within the scan's reach
+  (`info["teacher_skill"]`); the run-in before it is left to the retention teacher.
+- A quarter of the remaining ledge-course episodes start at the ledge's foot
+  (`module_start_share`), and the ledge's run-up is held at 1.8 m/s (`skill_speed_fixed`).
+- Speed levels move on their own rates, up at 70% of a window passed at speed and down under 40%
+  (`skill_speed_promote_rate`, `skill_speed_demote_rate`), never below what the starting pace asks
+  of a skill, nor below 1.0 / 1.5 / 1.0 m/s on climbs, hurdles and stairs up
+  (`skill_speed_floors`): played on single modules at level 0.9, 0.0.14 passed 4/40 climbs asked
+  for 0.6 m/s and 13/40 at 1.1, 14/40 hurdles at 0.8 and 20/40 at 2.15. The pace's floor is 2.0.
+- `--retain-from` names the checkpoint to hold to when `--resume` has already drifted from it.
+
+```bash
+caffeinate -i python scripts/train.py Procedural \
+  --resume models/procedural_0.0.16/checkpoint_1093898536_steps.zip --run-name procedural_0.0.17 \
+  --distill-from models/climb_0.0.21/final.zip --distill-coef 3 \
+  --retain-coef 1 --retain-from models/procedural_0.0.14/final.zip --ent-coef 0.001 --hours 10
+```
+
+### The StepUp specialist: hurdles and climbs (2026-11-16)
+
+`StepUp` (`tasks.step_up_cfg`) is Procedural on courses of one hurdle or one climb, to be distilled
+in like Climb and CatLeap (`procedural_0.0.23` passed hurdles 8/20 at level 0.94). Each module has a
+pose sequence (`climb_starts.STEP_CLIMB`: plant, step up, drive; `STEP_HURDLE`: plant, step up,
+over, step down), made on the modules themselves with `scripts/make_climb_keyframes.py --poses
+climb_plant climb_drive hurdle_plant hurdle_over hurdle_step_down`. Half the episodes start from one
+of these poses, in stride at the module's speed (the plant with its foot on the floor), drawn by the
+stage curriculum from the last pose back; the rest run the whole module and move its level. Going
+from pose to pose pays 30 a stage (`stage_pose`, two-sided; Procedural keeps 10).
+
+From `step_up_0.0.2` (2026-11-16): clean steps are pushed for. `step_up_0.0.1` passed 15/30 top-level
+hurdles but only 9 cleanly, a foot or shin on the face in 17, and its levels and speeds rose on the
+saved stumbles. Each touch of a hurdle's or climb's face costs 20 once (`step_face_touch`), and a
+foot in the air with the step ahead pays 2 for its height up to 0.10 m over the top
+(`feet_clearance`). A `lift` pose joined each sequence, the lead knee halfway up a stride before the
+plant, and the plant's lead foot is now ~0.13 m over the top's height (0.01 m before).
+
+`step_up_0.0.2` also failed unclean passes for the difficulty level and added a `hover` pose (the
+foot 4 cm over the top): both levels sank to 0 within 2 h, where a shin still dragged over the
+0.20 m hurdle's edge on 11/20 runs, and the tall steps were lost (hurdles 15/30 -> 5/20 at level 1),
+while `hover`, 5-7 cm from the step-up, was a second reward for one place. From `step_up_0.0.3` a
+clean pass is needed only for the speed level (`clean_step_skills`), the levels never fall below 0.7
+(`skill_level_floor`), and `hover` is gone. The plant starts are states along recorded clean,
+upright step-ups (`scripts/make_step_motions.py`, `g1_parkour/step_motions.py`; no leg on the face,
+the torso within 35 deg of upright): the climb's from the plant to the drive on the top, the
+hurdle's from the plant over the wall, joints moving as they were.
+
+From `step_up_0.0.5` (2026-11-17): a touch of a face costs 50 (20 until then, outweighed by the
+goal's 200), and the speed levels never go below hurdle 2.2 and climb 1.8 m/s (Procedural's 1.5 and
+1.0), so the fifth of modules run slower stay near where it steps cleanly. The climb's plant starts
+passed 0% in `step_up_0.0.4`: its recorded move, made for the old plant pose, ran on past the hover
+and step-up poses added on 11-17, and the move's own reverse curriculum kept drawing its last state,
+past the face and moving backward. It is gone; a climb plant start is the plant pose in stride, as
+the lift's is (5/12 with `step_up_0.0.4`, against 1/12). The hurdle keeps its recorded move.
+
+```bash
+caffeinate -i python scripts/train.py StepUp --resume models/procedural_0.0.23/final.zip \
+  --run-name step_up_0.0.1 --ent-coef 0.001 --max-std 0.35 --hours 6
+```
+
+### StepUp speed specialist
+
+`StepUpSpeed` starts from StepUp's trained policy, with hurdle and climb height ranges scaled by
+15%. It uses each skill's speed curriculum up to 5 m/s in 0.25 m/s increments. A promotion requires
+75% of the 20 eligible module attempts to pass cleanly, with the speed profile reaching 90% of the
+requested speed, at least 90% coverage, and mean shortfall no greater than 0.5 m/s. The inherited
+velocity-tracking reward and speed-shortfall penalty pay for matching the command; the fifth of
+modules sampled slower than their speed level do not count as speed attempts.
+
+```bash
+caffeinate -i python scripts/train.py StepUpSpeed \
+  --resume models/step_up_0.0.4/final.zip \
+  --run-name step_up_0.0.5 --timesteps 10000000000 --hours 5
+```
+
+### Distil the CatLeap specialist too (from `procedural_0.0.23`, 2026-11-15)
+
+`--distill-from` takes several checkpoints (`distill.TeacherSet`): each labels the modules of the
+skills its own run trained, Climb's the ledge and CatLeap's the cat leap; their skills may not
+overlap. The cat leap is in Procedural's default mix (`parkour_cfg`: weight 2.0, last in its
+course under level 0.5, half its reviews by failure, the specialist's fixed 2.6 m/s run-up, a stage
+start set of its own) with the specialist's leap-only rewards (`tasks.CAT_LEAP_REWARDS`: reach,
+arms, legs, knee drive, wall push and push power, all paying on a leap alone, so Climb's ledges
+are untouched). Its teacher labels from the scan's reach before the take-off edge
+(`info["teacher_skill"]`), where the jump is made; the run-in before it is the retention
+teacher's. Checked first: the specialist passes the same episodes on Procedural's cat-leap courses
+as on its own (8/10 at d = 0.5, 6/10 at d = 1, the 2.4 m gap).
+
+```bash
+caffeinate -i python scripts/train.py Procedural \
+  --resume models/procedural_0.0.21/final.zip --run-name procedural_0.0.23 \
+  --distill-from models/climb_0.0.21/final.zip models/cat_leap_0.0.6/checkpoint_2046450072_steps.zip \
+  --distill-coef 3 --retain-coef 3 --retain-from models/procedural_0.0.14/final.zip \
+  --retain-skip climb hurdle --ent-coef 0.001 --max-std 0.35 --hours 10
+```
+
+TensorBoard: `train/distill_share` (the share of rollout steps labelled), `train/distill_loss`
+(the mean squared distance on them: ~0.2 to start, the student's arms nowhere near the
+teacher's; it should fall within the first updates), `skill_difficulty/ledge`,
+`skill_pass_rate/ledge`, `skill_speed/ledge` (and `/cat_leap`), and the other skills' pass rates for regressions.
+Evaluate the student on ledges alone (`play.py Procedural --checkpoint ... --skills ledge
+--difficulty 0.9 --viewer none --episodes 40 --seed 1000`, against the teacher's 37/40) and on the
+other modules at its saved levels (`--training-mix`, or the scratch regression sweep against
+`procedural_0.0.14`: 26/40 goals on 40 ledge-free courses at seed 1000).
+
+### Three teachers, an equal mix and StepUpSpeed's speed rules (`procedural_0.0.25`, 2026-11-17)
+
+- **Teachers:** Climb's for the ledge, CatLeap's for the cat leap and `step_up_0.0.5` (StepUpSpeed) for
+  the hurdle and climb. The retention teacher, `procedural_0.0.14`, keeps the rest and skips the hurdle
+  and climb. On courses of eight level-1 hurdles in Procedural (seed 1000, 20 courses) the step-up
+  teacher reached the goal 10 times (73% completion) and `procedural_0.0.24` 0 times (17%); on climbs
+  12 (84%) against 7 (60%).
+- **An equal mix:** every skill weighs 1.0, the taught ones (hurdle, climb, ledge, cat leap) 1.1 and
+  the gap 1.05, with no scaling by level (`skill_maintain_share` None): 4.1% of modules each, 4.5% for
+  the taught ones. At `procedural_0.0.24`'s levels the old weights gave the gap (level 0) 26% of
+  modules, the cat leap 16%, and 14 mastered modules about 1% each.
+- **StepUpSpeed's speed rules for every skill:** an attempt counts once the speed profile asked 90% of
+  the module's target, and is at speed when it passed tracking 90% of the command, within 0.5 m/s;
+  a hurdle or climb only counts if no foot or shin touched its face (`clean_step_skills`). The hurdle
+  and climb get StepUp's floors (2.2 and 1.8 m/s, where their teacher trained) and its 3.5 m/s caps.
+  StepUpSpeed now inherits these settings from Procedural.
+
+`procedural_0.0.24` stopped after 9.2 of its 10 hours without a `final.zip`, so this run resumes its
+last checkpoint:
+
+```bash
+caffeinate -i python scripts/train.py Procedural \
+  --resume models/procedural_0.0.24/checkpoint_1427222808_steps.zip --run-name procedural_0.0.25 \
+  --distill-from models/climb_0.0.21/final.zip models/cat_leap_0.0.6/checkpoint_2046450072_steps.zip \
+    models/step_up_0.0.5/final.zip \
+  --distill-coef 3 --retain-coef 3 --retain-from models/procedural_0.0.14/final.zip \
+  --retain-skip climb hurdle --ent-coef 0.001 --hours 9
+```
+
+`procedural_0.0.25` (stopped after 8.8 h when the Mac's login session ended; last checkpoint
+`checkpoint_1478523088_steps`), played on single modules at its own levels and speeds against
+`procedural_0.0.24` on the same courses and commands (40 each, seed 1000): hurdle 33 vs 29, climb 36
+vs 33, rubble 35 vs 31, crumbling bridge 38 vs 34, the rest within a few, but the **cat leap 27 vs 33**.
+The gap (level 0) and the cat leap (level 0) never promoted. Under the stricter rules most speed levels
+fell (run 4.25 -> 3.53 m/s, rubble 3.69 -> 2.38), and the hurdle and climb sat on their floors: they
+pass at speed only ~20% of the time.
+
+### More teacher pull and more cat leaps (`procedural_0.0.26`, 2026-11-18)
+
+- `--distill-coef` takes one value per `--distill-from` teacher, in its order: each teacher's rows
+  weigh that much (`distill.Teacher.weight`). The loss is the mean over the labelled rows of weight
+  times distance, so with one value, or 0/1 weights, it is as before; a heavier teacher pulls harder.
+  The logged `distill_loss` includes the weights.
+- Spawn weights: hurdle, climb, ledge and rubble 1.3 (~5% of modules each), the cat leap 2.0
+  (~7.6%), the gap 1.05, the rest 1.0.
+- A gentler speed rule: an attempt is at speed when it passed tracking 70% of the command (90% in
+  `procedural_0.0.25`), within 1.5 m/s of it, 30% of the 5 m/s ceiling, so the 70% alone decides.
+  Attempts still count only once the command reached 90% of the target, and hurdles and climbs only
+  when clean. StepUpSpeed keeps its 90% within 0.5 m/s, as `step_up_0.0.5` trained.
+
+```bash
+caffeinate -i python scripts/train.py Procedural \
+  --resume models/procedural_0.0.25/checkpoint_1478523088_steps.zip --run-name procedural_0.0.26 \
+  --distill-from models/climb_0.0.21/final.zip models/cat_leap_0.0.6/checkpoint_2046450072_steps.zip \
+    models/step_up_0.0.5/final.zip \
+  --distill-coef 3 6 5 --retain-coef 3 --retain-from models/procedural_0.0.14/final.zip \
+  --retain-skip climb hurdle --ent-coef 0.001 --hours 4
+```
+
+Halfway (1 h 50 min, ~10M steps), played back as `procedural_0.0.25` was: mixed courses 17/40 goals
+(9/40), cat leap 32/40 (27), hurdle 35 (33), climb 35 (36), the rest within a few. Speed levels rose
+on every module whose speed can change (run 3.53 -> 4.91 m/s), but the robot runs ~75-85% of those
+commands. Hurdles still count as at speed only 3 times in 36 (a foot or shin on the face), so their
+level stays at the 2.2 m/s floor. Cat leaps pass 32/40 noise-free but 21/40 at full noise (~41% in
+training), under the 75% that moves a level. For the next run:
+
+- Lower action noise where it breaks a learned module (40 each, noise-free vs at training's noise):
+  the cat leap (32 vs 21), water tank (40 vs 13), spinning barrel (39 vs 24), rubble (35 vs 24) and
+  air vent (40 vs 29) train at 0.6, the ledge (39 vs 26 already at 0.6) at 0.5. The other modules
+  lost 0-6 of 40. The Climb and CatLeap specialists keep the 0.6 and 1.0 they trained at.
+- A faster gap setting alone does not help: set to 3.0, 3.5, 4.0 or 4.5 m/s, the command on the
+  approach averaged only 2.77-2.96 m/s (the speed profile's acceleration over a short run-up), the
+  student ran 2.45 m/s every time and passed 21-22/40 (the rest fall into the pit). The gap needs a
+  longer run-up and a policy that tracks it, or its own specialist.
+- A module a teacher labels trains at `distill.TAUGHT_ACTION_NOISE` (0.5) when the task sets no
+  scale for it (`distill.with_taught_action_noise`, applied by `train.py --distill-from`).
+- Levels move up at 50% of training attempts passed and down under 30% (75% / 50% until now): the
+  ~70% goal is for noise-free evaluation, and training's noisy attempts pass 10-40 points less
+  often. The stage curricula follow; the speed levels keep 75% / 50%; the Climb, CatLeap and StepUp
+  specialists keep 75% / 50%.
+- `train.py` restores SIGINT (ignored in a run started in the background with `&`, so `kill -INT`
+  did nothing to 0.0.26) and takes SIGTERM the same way: both save `interrupted.zip`.
+
+```bash
+caffeinate -i python scripts/train.py Procedural \
+  --resume models/procedural_0.0.26/final.zip --run-name procedural_0.0.27 \
+  --distill-from models/climb_0.0.21/final.zip models/cat_leap_0.0.6/checkpoint_2046450072_steps.zip \
+    models/step_up_0.0.5/final.zip \
+  --distill-coef 3 6 5 --retain-coef 3 --retain-from models/procedural_0.0.14/final.zip \
+  --retain-skip climb hurdle --ent-coef 0.001 --hours 4
+```
+
+### No more pace, and one log line per module (2026-11-19)
+
+- The pace, a course-wide speed curriculum (`pace`, `pace_range`, `pace_step`, `pace_window`,
+  `pace_promote`, `pace_demote`, `pace_skills`), is gone: once every module had its own speed
+  level it set only the start and finish pads and sat at its 2.0 m/s floor (2.05 in
+  `procedural_0.0.27`). `base_speed` (2.0 m/s) keeps what it fixed: each module's speed level
+  starts and bottoms out at `base_speed` times its factor (at most its cap), and the pads ask
+  `base_speed` times `default_speed_factor`. A saved state's `"pace"` is dropped on restore.
+- `train.py` prints the restored levels (the workers' mean) and the fixed-course evaluation's levels
+  one line per module and measure (`train.format_levels`):
+
+```text
+air_vent d=1.00
+air_vent s=4.40
+```
+
+### procedural_0.0.28: more cat leaps (2026-11-19)
+
+- The cat leap's spawn weight goes 2.0 -> 3.0 (~7.6% -> ~11% of modules): `procedural_0.0.27`
+  moved its level from 0 to 0.36 but passed only 14/40 there without noise.
+- 2 hours from `procedural_0.0.27`, otherwise as 0.0.27 (no pace since this run).
+
+```bash
+caffeinate -i python scripts/train.py Procedural \
+  --resume models/procedural_0.0.27/final.zip --run-name procedural_0.0.28 \
+  --distill-from models/climb_0.0.21/final.zip models/cat_leap_0.0.6/checkpoint_2046450072_steps.zip \
+    models/step_up_0.0.5/final.zip \
+  --distill-coef 3 6 5 --retain-coef 3 --retain-from models/procedural_0.0.14/final.zip \
+  --retain-skip climb hurdle --ent-coef 0.001 --hours 2
+```
+
+### Wall Run: the module, its poses and the WallRun task (2026-11-18/19)
+
+A horizontal wall run (`terrain.parkour.mod_wall_run`, experimental, in no Procedural mix): a 4-5 m run-up,
+an open pit 1.2 m long at d = 0 (0.5 m until wall_run_0.0.3) and 2.0 m at d = 1, a 2 m wall, 0.4 m thick (1 m for wall_run_0.0.2 and 0.0.3), along its left or right side (at random)
+(`WALL_RUN_FACE` 0.8 m left of the centre line, from 1.5 m before the pit to 1 m past it: 3.0 m long at d = 0, 4.5 m at d = 1), and a
+landing platform 2.8-3.2 m long. Waypoints: on the run-up 0.45 m off the wall 0.4 m before the pit
+(`climb_starts.WALL_RUN_LINE`, the take-off's line; 0.3 m until 2026-11-20),
+on the wall over the pit's middle 0.1 m off the face (so the run-up is pulled into the wall; 0.55 m for wall_run_0.0.4, 0.3 m before) and 0.9 m up (reached by a foot on the face alone, at any distance from it since 2026-11-20, at least 0.25 m
+over the platform and past the pit's start, `ParkourEnv._foot_on_wall`, so the pit is not simply jumped), 0.8 m onto the landing,
+and the landing platform's end (every module's last waypoint is its end, a metre past its last
+hazard plus the waypoint radius).
+
+Its seven stage poses (`climb_starts.WALL_RUN_STAGES`, the last first), from parkour coaching
+([Wikibooks: Tic Tac / wall run](https://en.wikibooks.org/wiki/Parkour/Basic_Moves/Tic_Tac),
+[WonderHowTo: wall run](https://parkour.wonderhowto.com/how-to/wall-run-parkour-freerunning-269617/)),
+sketched as stick figures in `results/wall_run_poses/` (`sketch_wall_run_poses.py`), then set on
+the G1 by `scripts/make_climb_keyframes.py --poses wall_last_stride wall_takeoff wall_plant wall_stride wall_cross
+wall_push wall_land --render results/wall_run_poses/sim` against a 1.2 m pit (renders numbered in
+run order, `1_wall_last_stride.png` to `7_wall_land.png`; the sketches have no last stride and start at the take-off):
+
+| Stage | Pose | Touches | Start velocity (m/s) |
+|---|---|---|---|
+| `wall_last_stride` | the outside (right) foot touching down where the take-off pushes off it, hips 6 cm lower behind it, turned ~10 deg toward the wall 0.48 m off it, inside leg trailing, inside arm forward with the elbow tucked (2026-11-20) | right foot on the run-up | run's speed on, 0.5 into the wall, 0.3 down |
+| `wall_takeoff` | last push off the outside (right) foot 0.5 m before the pit, hips 0.46 m from the face and turned ~10 deg (chest ~18 deg) toward it, inside knee driven at the wall, arms up | right foot on the run-up | run's speed on, 1.0 into the wall, 1.0 up |
+| `wall_plant` | inside foot 0.46 m up the face, inside hand on the wall, elbow bent to take the impact, leaning away over the pit, right knee driven close beside the left | left foot, left hand | run's speed on, 0.8 in, 0.5 up |
+| `wall_stride` | right foot planted ahead, body turned ~35 deg to the wall (square, the hips cannot cross a foot over), leaning away, left foot just off behind | right foot, left hand | run's speed on, 0.5 in, 0.4 up |
+| `wall_cross` | second wall step: the left foot swung past the right leg onto the face 0.27 m past the right's plant, right foot trailing, left hand still on the wall, right arm forward | left foot, left hand | run's speed on, 0.25 in, 0.3 up |
+| `wall_push` | last push off the face (off `wall_cross`'s foot), near-straight leg, arms thrown at the landing | left foot at 3 mm | run's speed on, 0.8 out, 0.3 up |
+| `wall_land` | right foot on the ball under the knee 0.69 m past the pit, knees bent, arms forward | right foot on the landing | run's speed on, 0.3 out, 0.6 down |
+
+`tests/test_wall_run.py` places each on a fresh course and checks those contacts.
+
+The start velocities follow the user's rule (2026-11-19): a wall run works only with momentum into
+the wall, upward and forward. The take-off runs into the wall hardest, each wall step turns some of
+that outward, and the push turns all of it outward toward the landing. Until then the plant and the
+stride started with nothing into the wall.
+
+The wall is brick on every side (face, back, ends and top, `_brick_skin`) with a "WALL RUN" graffiti
+piece on the face over the pit (runner, chevrons pointing the way), drawn by `scripts/make_wall_art.py`
+into `assets/`. Both are decoration: planes 2 mm off the wall, in the scene and its textures loaded only when it renders (`scene.VISUAL_ASSETS`), so
+training never sees or loads them. MuJoCo 3.3 draws a texture's transparent pixels in their
+colour, so the piece sits on an opaque plaster panel.
+
+The **WallRun** task (`tasks.wall_run_cfg`, 2026-11-19) trains it alone, like CatLeap and StepUp:
+
+- One wall run per course, from level 0.05 (a 1.24 m pit); levels move at 75% / 50% of a window of
+  20 whole runs passed, as the other specialists'.
+- Half the episodes start from a pose (`climb_starts.WALL_RUN`), drawn by the stage curriculum
+  from the landing back to a run-up start (`wall_run_up`: Climb's running stride on the floor 1.1-3 m
+  before the pit, `StageSet.start_x`, 0.45 m off the face, a foot planted; or, half the time, a state
+  along its recorded move, below), each moving at the run's commanded speed and aimed at the first waypoint
+  ahead of it. The poses, made on a 1.2 m pit, are fitted to each pit (`StageSet.fit_to_pit`):
+  the take-off as made, the plant, stride and cross spread with the pit's length, the push and
+  landing kept as far past it as made. Made on a left wall, mirrored on a right one (`StepActor.
+  mirror`), and never turned or moved sideways (that sank a foot or hand into the face).
+- Going from pose to pose pays 30 a stage (`stage_pose`, StepUp's), measured from the wall's face
+  (`StageSet.lateral`), so the body's distance from the wall counts: every other stage set's poses
+  are scored from the robot's own line, where a sideways move changes nothing. The cat leap's
+  rewards are off.
+- `stage_pose` (and `stage_pose_two_sided`) was `ledge_pose` until 2026-11-19 (the user): it scores
+  every specialist's stage poses, not only the ledge's. TensorBoard shows it as `stage_pose` from
+  then on.
+- Speed from 3 m/s (1.5 x `base_speed`, its floor) up to 5 m/s (cap 3.5 + headroom 1.5), the
+  sprints' 3.5 m/s² ramp, so the 4-5 m run-up reaches it. Full exploration noise (1.0).
+- procedural_0.0.28, never trained on it, at level 0.05: the take-off 3/16 runs, the plant 0/8, the
+  stride 5/8, the cross, push and landing 8/8.
+- wall_run_0.0.1 (2026-11-19, stopped after 1.6 h, ~5.5M steps): from the poses the take-off passed
+  93%, plant 75%, the rest 100%, but from the course start 0/20 in every eval. It reached the
+  run-up's waypoint and fell at the edge, first into the pit, then forward on the platform. Three
+  causes, fixed for wall_run_0.0.2: the scan (0.4 m to either side) never saw the wall from 0.45 m
+  off it; the wall waypoint, 0.2 m up, read like any floor waypoint across a gap (1.05 m under the
+  pelvis, against 1.25 m); and nothing started between running and the take-off pose. The wall is
+  now 1 m thick so the scan reads one wall, not a 0.2 m ridge with a drop behind it.
+- Planted starts (`StageSet.planted`) settle their foot on the floor on any obstacle from
+  2026-11-19; until then only a ledge's did, so the step-ups' and the wall run's kept their feet
+  where the jitter left them.
+- wall_run_0.0.2 (2026-11-19 18:17, 4 h, ~23M steps): the new start velocities worked: every pose
+  from the take-off on passed 100%. The run-up start passed 0% and the course 0/20 (all
+  bad_orientation). From the run-up it leaned and pitched forward from ~1.5 m out and dove. On a
+  0.5 m pit the dive paid: one run's torso reached the landing's waypoint, another's foot brushed
+  the wall 0.25 m before the edge, which counted as the wall waypoint. For wall_run_0.0.3 (8 h,
+  resumed from 0.0.2): the pit is 1.2 m at d = 0, the poses' own; a wall foot counts only past the
+  pit's start; and run-up starts are drawn 0.8-3 m before the pit (2-3 m before), down to a stride
+  from the take-off.
+- wall_run_0.0.3 (2026-11-19 22:14 to 11-20 06:14, ~47M steps): the take-off went from 0.5% to 95%,
+  a real one-kick wall run (a tic-tac: one foot on the face past the edge for ~8 steps, then across
+  the 1.2 m pit); plant to landing ~100%. The run-up stayed at 0% and the course at 0/20, so the
+  level and speed never moved. From the run-up it never touched the wall: at the take-off's spot
+  it ran 0.23-0.34 m off the face (the take-off 0.41), 10-18 cm low and falling, bent forward 18-25
+  deg, its inside arm on the wall, and in 3 of 4 rollouts on the wrong foot. Both waypoints lay
+  0.3 m off the face, closer than every pose, so it was told to run along the wall.
+- For wall_run_0.0.4 (2026-11-20, the user): the run-up line and its waypoint at 0.45 m
+  (`WALL_RUN_LINE`), the wall waypoint at 0.55 m; a last-stride pose (`wall_last_stride`) between the
+  run-up and the take-off; and a move recorded from the run-up through the take-off onto the wall
+  (`step_motions.STEP_MOTIONS["wall_run_up"]`, by `scripts/make_step_motions.py`, extended from
+  StepUp's: a cross-entropy search over six open-loop action phases from 1.5 m before the pit,
+  scored by the pose score to the plant). Half the run-up's starts are along it
+  (`stage_motion_share` 0.5; the run-up is the one stage that is not target-only, so the rest start
+  on its stretch). The plant counts in the search only once a foot has reached the face past the
+  pit's start while the body still moves into the wall (`planted_moving_in`): scored on closeness
+  alone, every seed "reached" the plant in mid-air, off the inside foot, no wall touched; with a
+  wall foot alone the move drifted away from the wall the whole flight. The user picked that one,
+  search 2 (wall foot only, seed 1 of 8, `results/wall_run_motions/`): it takes off the outside
+  foot at the last stride's spot, keeps 2.4-2.6 m/s, turns ~28 deg to the wall and plants the left
+  foot on it for two recorded states, 0.6 m off the face, though moving away from it (-0.1 to -0.8
+  m/s). Search 3 (into the wall at the touch, `results/wall_run_motions_in/`) rose 2 m/s but slowed
+  to 1.3-1.5 m/s and only brushed the wall; it is kept as the reference for a later gap-jump
+  specialist in `results/Gap/`. `--video DIR` films the chosen move.
+- wall_run_0.0.4 (2026-11-20 11:31, stopped after ~2 h): the wall waypoint, 0.55 m off the face,
+  lay 0.1 m farther out than the run-up's line, so every course term (progress, heading, speed)
+  said "run straight on": it jumped the pit beside the wall without touching it (78% of episodes
+  into the pit; run-up and last-stride starts 0%, plant onward 100%, course 0). For wall_run_0.0.5
+  the wall waypoint sits 0.1 m off the face (`WALL_RUN_ON_WALL_OFF`), pulling the run-up ~12-20 deg
+  into the wall, still within the waypoint radius of the plant, stride and cross torsos.
+- wall_run_0.0.5 (2026-11-20 13:40, stopped after ~1 h): on the run-up's line to the edge at 3 m/s,
+  but no jump: from the last stride it ran off the edge leaning forward, 0% from the run-up and the
+  last stride, 100% from the take-off pose, whose start already rises (1.0 m/s up, 1.0 into the wall).
+  Search 2's states passed 0/6 each: they drift away from the wall, and their touch was 0.72 m from
+  the moved waypoint. For wall_run_0.0.6 (the user): the wall waypoint is reached by a foot on the
+  wall alone, at any distance; and the run-up's move is recorded to the take-off, not the plant,
+  ending only on a step the body is within 0.15 m (RMS over the climb points) of the take-off pose
+  while moving at least 0.9 m/s up, 0.6 into the wall and 2.4 along, no sole sunk past 1 cm
+  (`make_step_motions.taking_off`, scored by its shortfall so the search can climb it). From the
+  take-off pose with its start speeds changed, 0.0.5 passed 7/8 at 1.0 in / 1.0 up, 4/8 at 0.8 /
+  0.8 and 1/8 at 0.64 / 0.6: the rise is what counts. Six searches: up 0.3 m/s ended at 0.6 up
+  (passed 0); with no speed along, it slowed to 1.3 m/s; within the pose's own reach (0.34 m) the
+  inside foot trailed 0.5 m behind, not swung up to the wall. The recorded move (seed 2 of 8) ends
+  0.24 m before the edge at 2.5 / 0.8 / 1.4 m/s. 0.0.5 still passed 0/56 from its states, but from
+  the last one it now plants (the wall waypoint counts within 3 steps); the foot lands low (0.16-0.22
+  m up the face, the pose's 0.30-0.49), the body 9 cm low and 0.6 m/s slow, and it slides down. Search
+  2 is kept in `results/wall_run_motions/search2_plant/`.
+- wall_run_0.0.6 (2026-11-20 16:18 → 11-21 00:18): 0% from the run-up and the last stride all
+  run, ~100% from the take-off on, course 0/20. The recorded move's last state never passed, so its
+  reverse curriculum never moved back (0/56 at the end too): from it the wall foot lands before the
+  edge, the body flies low and hits the landing's edge; it is slower than the take-off pose's start
+  (2.5 m/s to ~3.1). From the run-up the policy ran the line at ~2.4 m/s, sank its hips from 0.5 m
+  out and dove; from the last stride it turned in but sank without pushing. It used the push the
+  take-off's start gave it and never made one. For wall_run_0.0.7 (the user): the take-off starts
+  on a speed ladder (`StageSet.speed_ladder`): its pose's speed into the wall and up scaled by 0,
+  0.2 … 1.0, forward kept, drawn by the recorded moves' reverse curriculum (full first, a rung lower
+  once half its last 10 pass). 0.0.6 passed 16/16 at 1.0, 5/16 at 0.8, 0/16 below. The recorded
+  run-up move is retired (`make_step_motions.RETIRED`; search 6 kept in
+  `results/wall_run_motions/search6_takeoff/`).
+- wall_run_0.0.7 (2026-11-21 01:17 → 09:17): the ladder worked. From the take-off with none of the
+  push given 5/16, then 15, 16, 14, 14, 16 of 16 at 0.2 … 1.0 (0.0.6: 0 below 0.8). The take-off
+  passed 30-66% all run, so it stayed the frontier with half the starts, and the last stride (~7%)
+  and run-up stayed at 0 (0/8 each, no wall contact): from the last stride the hips sink from 1.19
+  to 1.04 m and reach the take-off's place ~0.2 m low, falling 1.4 m/s (its bottom rung starts at
+  1.25 m, level). Course 0/20. For wall_run_0.0.8 (the user): the starts focus on the stages not yet
+  learnt (`WALL_RUN.focus`: take-off, last stride, run-up; 80% of stage starts, the last stride ~20%).
+- wall_run_0.0.8 (2026-11-21 12:20 → 20:20): the take-off with none of the push given 5/16 → 12/16
+  (15-16/16 above), its stage 55% → 70%; the last stride and run-up 0% all run, course 0/20. From
+  the last stride it sits down: the right foot (planted at 0.53 m before the edge, the take-off's
+  drive foot at 0.47: one stance) leaves the floor mid-stance unpushed, the body keeps a 20-25 deg
+  lean and the hips sink 1.19 → 0.9 m by the edge. Its push was narrow: from a pose 80-95% of the
+  way to the take-off (5 deg less turned, joints 0.3 rad off) 0/16, and with the take-off pose's
+  start jittered more (0.05 rad, turned ±0.1) it fell to 5/16. For wall_run_0.0.9 (10 h; the user:
+  more changes rather than fewer): the last stride starts on a pose ladder toward the take-off
+  (`WALL_RUN.pose_ladder`: 0, 0.2, 0.4, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0 of the way, its own speeds
+  kept, the take-off end first; 0.0.8 3/16 at 1.0, 0 below); the run-up, last stride and take-off
+  start jittered more (`WALL_RUN.jitter`: joints ±0.05 rad, turned ±0.1); and three in four
+  episodes start from a stage (`climb_stage_share` 0.75, was 0.5).
+- `wall_run_0.0.9` (stopped after 8.9 h, `interrupted.zip`): the take-off solved under the extra
+  jitter (speed ladder 0 → 1.0: 14, 15, 16, 16, 16, 16 of 16; 0.0.8 5-14). The last stride's pose
+  ladder climbs about one rung every 2-3 h: 15:20 1/3/11 of 16 at 0.9/0.95/1.0, 19:01 7/10/12
+  (0.95 passed); 0.8 and below 0/16, course 0/20. Steady with no sign of stalling, so
+  `wall_run_0.0.10` resumes it unchanged for 10 h (the ladder's rung records are not saved and
+  re-promote from 1.0).
+- `wall_run_0.0.10` (stopped after 4.5 h; it hung on SIGINT without writing `interrupted.zip`, so
+  0.0.11 resumes its 23:33 checkpoint): the 0.8 rung first passed (4/16), but 0.9 and 0.95 sat at
+  7/16 and the gain slowed. For `wall_run_0.0.11` (8 h, the user): the last stride tilted 10 deg
+  back (`make_climb_keyframes` `tilt`: pelvis pitch 19.5 -> 9.7 deg, trunk 13 -> 3 deg, legs and
+  plant kept; 0.0.10 on its ladder 0/0/0/0/0/1/5/12/15 of 16), and a ladder's rungs besides the
+  frontier drawn by progress (`ClimbStages.by_progress`: 0.1 + 4 p (1 - p) of the failure rate,
+  so rungs passing sometimes get the most starts, not the ones passing none). The viewer also
+  fades a wall run's wall standing between the camera and the robot (`camera.WallFade`).
+
+- `wall_run_0.0.11` (8 h): the last stride's ladder 0/0/0/0/0/6/13/14/16 of 16 (0.8 6, 0.9 5 →
+  13), the take-off 13-16/16 on every rung, course 0/20. But it never took off: from the take-off
+  with no push the root never rose, and the wall waypoint counted 3-5 steps in, the take-off pose's
+  raised left foot (0.30 m up beside the face) tapped on it 5-14 cm past the edge; it then ran the
+  wall low (feet near the platform's height, the root ~0.28 m under the plant pose's) to the goal.
+  The last stride passed only from rungs that started with that foot by the wall. For
+  `wall_run_0.0.12` (10 h, the user): a foot on the wall counts 0.40 m over the take-off platform
+  (`WALL_FOOT_OVER`, was 0.25) and only with the root 1.35 m over it (`WALL_ROOT_OVER`; the
+  take-off pose's is 1.25, the plant's 1.435; 0.0.11 peaked at 1.36-1.46 given the full push).
+  0.0.11 under it: take-off rungs 0, 0, 0, 0, 1, 9 of 16, the last stride 0 everywhere.
+- `wall_run_0.0.12` (stopped after 1.7 h): the waypoint rule worked, counting with the root at
+  1.35-1.37 m and the foot 0.40-0.52 m up, and the take-off rungs rose to 0, 0, 0, 3, 6, 10 of 16.
+  Several rungs, though, could not be passed at all. Searched open-loop actions peaked the root at
+  1.298 m from the take-off given no push (straight-legged standing is 1.293): its stance leg
+  ends the push straight. They peaked at 1.287 m from the last stride's 1.0 rung, the take-off's
+  posture at the last stride's sinking speed; that rung was its frontier, half its starts. For
+  `wall_run_0.0.13` (resumed from 0.0.12, 10 h): the take-off starts given its full push (its
+  speed ladder retired), and the last stride's ladder blends the sideways and upward speed toward
+  the take-off's too, its rungs 0, 0.2, 0.8, 0.9, 0.95, 1.0. Every one peaks over 1.35 (1.548 from
+  the last stride itself); 0.4, 0.6 and 0.7 did not (1.324, 1.336, 1.354). 0.0.12 on it: 0, 0, 0,
+  3, 6, 10 of 16.
+
+- `wall_run_0.0.13` (10 h): the take-off with its full push passed 92-100%, and the last stride's
+  ladder 0, 0, 14, 16, 16, 16 of 16 (rungs 0, 0.2, 0.8, 0.9, 0.95, 1.0); the course 0/20. From the
+  0.2 rung and the pose itself it lifted the planted foot as the hip passed over it, unpushed, and
+  ran off the edge into the pit, after ~5 h with 0.2 the frontier. For `wall_run_0.0.14` (8 h,
+  the user): the last stride starts along a push recorded onto the wall
+  (`scripts/make_step_motions.py --moves wall_last_stride`, `step_motions.STEP_MOTIONS`), its
+  ladder retired. The search is scored to a plant that counts (`planting`: a foot on the face,
+  the root 3 cm over 1.35 m); the push hops, stomps and lifts off at 1.4 m/s up, planting at step
+  26 (root 1.387). It is recorded every 2nd step up to 3 steps before the plant: started on the
+  plant itself, the foot pressed into the face was pushed off it and the plant never counted.
+  The stomp's states (foot 1-1.8 cm into the floor) are not started from, so 10 of its 12 states
+  are: steps 1-9 and 15-23. 0.0.13 from them, latest first: 5, 1, 1, 0, 0... of 16.
+- `wall_run_0.0.14` (8 h): every state from the lift-off on (steps 15-23) passed 16/16 within 3 h;
+  every one before it 0/16, the course 0/20. From step 9, just before the stomp and the frontier
+  for ~5 h, it lifted the stance foot unpushed and ran into the pit, as 0.0.13 did. The stomp's
+  states (steps 11 and 13, 0.45 and 1.3 m/s up) were not started from, their sole 1.1-1.8 cm into
+  the platform past `STAGE_START_DEPTH`; lifted onto it, they lose the stomp's rebound and step 11
+  no longer plants. Since 2026-11-24 a recorded move's sole may be `MOTION_START_DEPTH` (2 cm)
+  under the floor it was made on (rise 0: the wall run's platform; hurdles keep 1 cm), so all 12
+  states start. 0.0.14 on them, latest first: 16, 16, 16, 16, 16 (step 13), 0 (step 11), 0...
+- `wall_run_0.0.15` (8 h): the push's states from step 13 on passed 15-16/16; steps 1-12 0/16 the
+  whole run (step 12 already 1.0 m/s up), the course 0/20. From step 11-12 it lifted the stance
+  foot and swung it forward instead of stomping. Not the action range (the push replayed within
+  the policy's targets still plants) nor the shaping (over 25 steps from step 11 the push earned
+  ~+34, the policy ~-33): `stage_pose` scores closing on the next stage's fixed pose, never the
+  stomp's timing. For `wall_run_0.0.16` (8 h, the user): after a start along the push, following
+  its joints pays up to 3 a step (`motion_tracking`, `exp(-(rms / 0.3 rad)^2)` against the push's
+  joints as many steps on, `ClimbState.step`) until its last state, 3 steps before the plant;
+  nothing on any other start. The push replayed scores ~0.97 a step, 0.0.15 ~0.15-0.2.
+- `wall_run_0.0.16` (8 h): unchanged, steps 1-12 0/16, 13-23 15-16/16, the course 0/20; its
+  tracking from step 11 rose 2.2 -> 2.5 of the push's ~12. The frontier's starts are 2-3% of a
+  batch, and PPO stops nearly every update on its KL limit within the first epoch. Given the push's
+  own actions to step 15 and its own after, 0.0.16 reached the goal 8/8 from step 11 and 4-6/8 from
+  steps 1-9: it can run the wall, it only lacks the push. For `wall_run_0.0.17` (8 h, the user): the
+  push's actions teach it, as a distillation teacher's would (`SymmetricPPO.motion_coef`, WallRun's
+  default 2; `info["motion_action"]`, `step_motions.STEP_MOTION_ACTIONS`, kept to step 15 by
+  `make_step_motions.TAUGHT_UNTIL`), on its starts along the push only. `motion_tracking` stays.
+
+```bash
+caffeinate -i python scripts/train.py WallRun \
+  --resume models/wall_run_0.0.12/interrupted.zip --run-name wall_run_0.0.13 --ent-coef 0.001 --hours 10
+caffeinate -i python scripts/train.py WallRun \
+  --resume models/wall_run_0.0.13/final.zip --run-name wall_run_0.0.14 --ent-coef 0.001 --hours 8
+caffeinate -i python scripts/train.py WallRun \
+  --resume models/wall_run_0.0.14/final.zip --run-name wall_run_0.0.15 --ent-coef 0.001 --hours 8
+caffeinate -i python scripts/train.py WallRun \
+  --resume models/wall_run_0.0.15/final.zip --run-name wall_run_0.0.16 --ent-coef 0.001 --hours 8
+caffeinate -i python scripts/train.py WallRun \
+  --resume models/wall_run_0.0.16/final.zip --run-name wall_run_0.0.17 --ent-coef 0.001 --hours 8
+python scripts/play.py WallRun --checkpoint models/procedural_0.0.28/final.zip --climb-stage all --viewer none
+```
+
+Next: distillation into Procedural once it runs the wall.
+
 ### NOTE:
 
 ```bash
@@ -442,7 +1001,11 @@ every skill at that worker's level (0.70-0.75), and the windows sort them out wi
   (`pace_skills`: run, lateral shift, gap, ramp, wind turbine, stepping stones), since the slow
   modules' easily met commands had carried it; those six are weighted 3.0 (`SPRINT_SKILLS`;
   wind turbines 2.0, stepping stones 0.5) and every other skill 0.5, so at 0.0.9's levels the
-  pace modules are ~54% of modules, up from ~20% (runs were ~1.3%), and runs are 6-10 m long; a
+  pace modules are ~54% of modules, up from ~20% (runs were ~1.3%), and runs are 6-20 m long with
+  white distance lines every 5 m, each with a "<d>m" label on the top just before its line along
+  the robot's right-hand edge (the side `side_view` looks from), reading along the course, and
+  "Run" along the same edge at the module's start; every other module has its name painted the
+  same way on the flat just before it (`MODULE_LABELS`, e.g. "STEPPING STONES", one word a line); a
   shortfall costs 1.0 a step per m/s instead of 0.5 (played at pace 2.9, 0.0.9 earned 2.2-2.8 a
   step on slow modules, whose commands are easily met, but 1.1-1.5 on sprints run at half their
   command, so its velocity tracking came from slow obstacles; going 1.45 -> 1.8 m/s on a 9 m run
@@ -501,6 +1064,17 @@ every skill at that worker's level (0.70-0.75), and the windows sort them out wi
   logged as `skill_speed/<skill>` and `skill_speed_pass_rate/<skill>`; checkpoints without them
   start each skill from the pace and its cap. 0.0.11 at pace 5 asked their cap of ten skills and
   passed the mastered ones 74-95% of the time, so the caps, not the robot, had set their speed.
+  From `procedural_0.0.24` (2026-11-16) the speed levels are reworked: `procedural_0.0.23`'s run
+  level reached 17.5 m/s while the robot ran ~3 m/s, because an attempt was judged against the
+  speed profile's ramped command, which on most modules never got near the level. Now an attempt
+  counts only once the profile asked at least 85% of the module's target (`skill_speed_reach`);
+  it is at speed when it passed tracking 85% of the command, within 15% (`skill_speed_covered`).
+  A level rises 0.25 m/s at 75% of a window at speed and falls below 50%; every level, and the
+  pace, stops at 5 m/s (`skill_speed_max`). A fifth of a skill's modules run at a random speed
+  between its floor and its level (`skill_speed_slow_share`) and never count for its speed, to keep
+  the skill stable at any pace. The gap's run-up is held at 3 m/s (`skill_speed_fixed`). The
+  profile now also looks past the next stretch when slowing down: a short stretch before a slower
+  one is entered slow enough to keep slowing, so the command never jumps.
   `procedural_0.0.10` ended at pace 3.65 and ran
   runs at 2.85 m/s (p90 3.07, max 3.37) against 1.37 for `procedural_0.0.9`, but crossed
   stones at 1.26 m/s against their 1.5 m/s cap, two steps a stone.
@@ -634,7 +1208,7 @@ module of the course is then at exactly that difficulty.
   low end, and it rises another 0.14 m over 0.8 m. This V with a pit at the bottom is the
   trampoline's signature in the height scan, found in no other module. Flat, mid-bed it read
   like a climb. The slot is at least one 0.2 m scan row wide, so a ray always lands in it, and
-  narrower than the shortest `gap` (0.27 m). The bed is a 10 kg body on a spring (5000 N/m, a
+  narrower than the shortest `gap` (1.08 m). The bed is a 10 kg body on a spring (5000 N/m, a
   slide joint along the bed's normal), not a soft contact: soft contacts either barely gave
   or, underdamped, launched the robot (one test throw reached 11 m). The spring alone returned
   about half a landing's energy, so `TrampolineActor` launches the robot: a landing faster than
@@ -708,8 +1282,8 @@ module of the course is then at exactly that difficulty.
   duct opens where the ramp ends. Outside, a 2.5 m ledge at the outlet's height (`AIR_VENT_LEDGE`;
   1 m put the hands at the drop with the knees still at the outlet, the robot being ~1 m long on
   all fours) is room to stand up, over an updraft through a grate in its floor (`AirLiftActor`):
-  while the base is over the ledge and below standing height it is pushed up by up to half
-  (`d` = 0) to 80% (`d` = 1) of the robot's weight (`AIR_VENT_LIFT_SHARE`), all of it on hands and knees and fading to nothing standing, so it helps the
+  while the base is over the ledge and below standing height it is pushed up by up to 80%
+  (`d` = 0) to half (`d` = 1) of the robot's weight (`AIR_VENT_LIFT_SHARE`), all of it on hands and knees and fading to nothing standing, so it helps the
   robot up but never floats it. When rendering, air streaks rise from the grate and fade: faint,
   drifting at 0.8 m/s while idle, rushing up at 6 m/s, brighter and stretched like motion blur at
   full lift, easing between the two. Then the floor drops the ramp's rise back to the inlet's level onto an

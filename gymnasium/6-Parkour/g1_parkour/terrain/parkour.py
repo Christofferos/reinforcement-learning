@@ -13,8 +13,12 @@ from typing import Callable
 
 import numpy as np
 
+from ..climb_starts import WALL_RUN_LINE
 from ..mdp.events import ICE_MATERIAL, ICE_RGBA
-from .actors import AirLiftActor, CrumbleActor, ElevatorActor, GrilleActor, RunClockActor, TrampolineActor, WindActor
+from .actors import (
+    AirLiftActor, CrumbleActor, ElevatorActor, GrilleActor, LedgeActor, RunClockActor, StepActor, TrampolineActor,
+    WindActor,
+)
 from .core import Box, TerrainBody, TerrainSpec, WaterVolume, segment
 
 PLATFORM_THICKNESS = 0.4
@@ -29,6 +33,8 @@ class Cursor:
     y: float = 0.0
     z: float = 0.0
     index: int = 0
+    height_scale: float = 1.0
+    """Module-local scale on obstacle heights."""
 
 
 @dataclass
@@ -43,6 +49,14 @@ class ModuleOutput:
     exit_flat: float = 0.0
     """Flat metres before the module's last waypoint, past its last hazard (its run-out), where
     the speed profile may speed up for a faster module ahead; 0 for none."""
+    on_top: tuple[int, ...] = ()
+    """Indices into ``waypoints`` reached only standing on them (``TerrainSpec.waypoint_on_top``)."""
+    on_wall: tuple[int, ...] = ()
+    """Indices into ``waypoints`` reached only with a foot on a wall's face (``TerrainSpec.
+    waypoint_on_wall``)."""
+    starts: list[tuple[int, tuple[float, float, float]]] = field(default_factory=list)
+    """Practice starts (``TerrainSpec.practice_starts``): (index into ``waypoints`` of the first
+    target, terrain-surface spawn point)."""
 
 
 def _lerp(low: float, high: float, t: float) -> float:
@@ -96,17 +110,130 @@ of the run's commanded speed the robot must average across it at ``d`` = 0 and 1
 episode ends ``"too_slow"`` (``RunClockActor``)."""
 
 
+TEXT_RGBA = (1.0, 1.0, 1.0, 1.0)
+TEXT_EDGE_INSET = 0.12
+"""Metres in from a platform's right-hand edge (-y) to the bottom of painted text."""
+
+# Stroke font: each glyph a tuple of ((v0, h0), (v1, h1)) line segments in a unit box, v up and h
+# to the right, both in [-0.5, 0.5]. Capitals for the module labels, digits (seven-segment) and a
+# lowercase m for the run's distance marks, u and n for its "Run".
+_SEVEN = {
+    "a": ((0.5, -0.5), (0.5, 0.5)), "b": ((0.5, 0.5), (0.0, 0.5)), "c": ((0.0, 0.5), (-0.5, 0.5)),
+    "d": ((-0.5, 0.5), (-0.5, -0.5)), "e": ((-0.5, -0.5), (0.0, -0.5)), "f": ((0.0, -0.5), (0.5, -0.5)),
+    "g": ((0.0, -0.5), (0.0, 0.5)),
+}
+_STEM_L, _STEM_R = ((-0.5, -0.5), (0.5, -0.5)), ((-0.5, 0.5), (0.5, 0.5))
+_TOP, _MID, _BOTTOM = ((0.5, -0.5), (0.5, 0.5)), ((0.0, -0.5), (0.0, 0.5)), ((-0.5, -0.5), (-0.5, 0.5))
+STROKE_FONT: dict[str, tuple] = {
+    **{digit: tuple(_SEVEN[n] for n in names) for digit, names in {
+        "0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc", "5": "afgcd",
+        "6": "afgecd", "7": "abc", "8": "abcdefg", "9": "abfgcd"}.items()},
+    "A": (((-0.5, -0.5), (0.5, 0.0)), ((0.5, 0.0), (-0.5, 0.5)), ((-0.1, -0.3), (-0.1, 0.3))),
+    "B": (_STEM_L, ((0.5, -0.5), (0.5, 0.3)), ((0.5, 0.3), (0.25, 0.5)), ((0.25, 0.5), (0.0, 0.3)),
+          ((0.0, -0.5), (0.0, 0.3)), ((0.0, 0.3), (-0.25, 0.5)), ((-0.25, 0.5), (-0.5, 0.3)),
+          ((-0.5, 0.3), (-0.5, -0.5))),
+    "C": (_TOP, _STEM_L, _BOTTOM),
+    "D": (_STEM_L, ((0.5, -0.5), (0.5, 0.2)), ((0.5, 0.2), (0.2, 0.5)), ((0.2, 0.5), (-0.2, 0.5)),
+          ((-0.2, 0.5), (-0.5, 0.2)), ((-0.5, 0.2), (-0.5, -0.5))),
+    "E": (_STEM_L, _TOP, ((0.0, -0.5), (0.0, 0.3)), _BOTTOM),
+    "G": (_TOP, _STEM_L, _BOTTOM, ((-0.5, 0.5), (0.0, 0.5)), ((0.0, 0.5), (0.0, 0.1))),
+    "H": (_STEM_L, _STEM_R, _MID),
+    "I": (((-0.5, 0.0), (0.5, 0.0)), ((0.5, -0.3), (0.5, 0.3)), ((-0.5, -0.3), (-0.5, 0.3))),
+    "K": (_STEM_L, ((0.0, -0.5), (0.5, 0.5)), ((0.0, -0.5), (-0.5, 0.5))),
+    "L": (_STEM_L, _BOTTOM),
+    "M": (_STEM_L, _STEM_R, ((0.5, -0.5), (-0.1, 0.0)), ((-0.1, 0.0), (0.5, 0.5))),
+    "N": (_STEM_L, _STEM_R, ((0.5, -0.5), (-0.5, 0.5))),
+    "O": (_TOP, _STEM_R, _BOTTOM, _STEM_L),
+    "P": (_STEM_L, _TOP, ((0.5, 0.5), (0.0, 0.5)), _MID),
+    "R": (_STEM_L, _TOP, ((0.5, 0.5), (0.0, 0.5)), _MID, ((0.0, 0.0), (-0.5, 0.5))),
+    "S": (_TOP, ((0.5, -0.5), (0.0, -0.5)), _MID, ((0.0, 0.5), (-0.5, 0.5)), _BOTTOM),
+    "T": (_TOP, ((0.5, 0.0), (-0.5, 0.0))),
+    "U": (_STEM_L, _BOTTOM, _STEM_R),
+    "V": (((0.5, -0.5), (-0.5, 0.0)), ((-0.5, 0.0), (0.5, 0.5))),
+    "W": (((0.5, -0.5), (-0.5, -0.25)), ((-0.5, -0.25), (0.1, 0.0)), ((0.1, 0.0), (-0.5, 0.25)),
+          ((-0.5, 0.25), (0.5, 0.5))),
+    "Y": (((0.5, -0.5), (0.0, 0.0)), ((0.5, 0.5), (0.0, 0.0)), ((0.0, 0.0), (-0.5, 0.0))),
+    "m": (((-0.5, -0.5), (0.35, -0.5)), ((0.15, -0.5), (0.4, -0.25)), ((0.4, -0.25), (0.15, 0.0)),
+          ((0.15, 0.0), (-0.5, 0.0)), ((0.15, 0.0), (0.4, 0.25)), ((0.4, 0.25), (0.15, 0.5)),
+          ((0.15, 0.5), (-0.5, 0.5))),
+    "u": (((0.35, -0.5), (-0.5, -0.5)), _BOTTOM, ((-0.5, 0.5), (0.35, 0.5))),
+    "n": (((-0.5, -0.5), (0.35, -0.5)), ((0.15, -0.5), (0.4, -0.15)), ((0.4, -0.15), (0.15, 0.5)),
+          ((0.15, 0.5), (-0.5, 0.5))),
+}
+
+
+def paint_text(name: str, text: str, x: float, c: Cursor, align: str = "end", width: float = 0.16,
+               height: float = 0.28, gap: float = 0.045, stroke: float = 0.012, row: int = 0) -> list[Box]:
+    """White decoration-only strokes (``STROKE_FONT``) spelling ``text`` on the platform top at
+    the cursor's height, along its right-hand edge (-y, ``TEXT_EDGE_INSET`` in), glyph "up"
+    pointing +y and the text running along +x: upright and left to right from the robot's
+    right-hand side, where side_view looks from (the user, 2026-11-17). ``x`` is where the text
+    starts (``align`` "start") or ends ("end"); ``row`` 1 is a second line beyond the first. A
+    space is an empty glyph."""
+    pitch = width + gap
+    span = len(text) * pitch - gap
+    x0 = x if align == "start" else x - span
+    y0 = c.y - DEFAULT_WIDTH / 2.0 + TEXT_EDGE_INSET + row * (height + 0.08)
+    z = c.z + 0.008
+    marks = []
+    for char_index, char in enumerate(text):
+        char_x = x0 + width / 2.0 + char_index * pitch
+        for segment_index, (a, b) in enumerate(STROKE_FONT.get(char, ())):
+            start = (char_x + a[1] * width / 2.0, y0 + (a[0] + 0.5) * height, z)
+            end = (char_x + b[1] * width / 2.0, y0 + (b[0] + 0.5) * height, z)
+            marks.append(segment(f"{name}_{char_index}_{segment_index}", start, end, stroke / 2.0,
+                                 material=None, rgba=TEXT_RGBA, visual=True))
+    return marks
+
+
+MODULE_LABELS: dict[str, str] = {
+    "air_vent": "AIR VENT", "ball_balance": "BALLS", "beam": "BEAM", "cat_leap": "CAT LEAP",
+    "climb": "CLIMB", "crumbling_bridge": "INDY BRIDGE", "gap": "GAP", "hurdle": "HURDLE",
+    "icy_slide": "ICE SLIDE", "lateral_shift": "LATERAL", "ledge": "LEDGE", "ramp": "RAMP",
+    "rubble": "RUBBLE", "seesaw": "SEESAW", "sliding_elevator": "ELEVATOR",
+    "spinning_barrel": "BARRELS", "stairs_up": "STAIRS", "stairs_down": "STAIRS",
+    "stepping_stones": "STEPPING STONES", "tilt_passage": "NARROW PASSAGE", "tunnel": "TUNNEL",
+    "trampoline": "TRAMPOLINE", "wall_run": "WALL RUN", "water_tank": "WATER TANK",
+    "wind_turbine": "WIND TURBINE",
+}
+"""What is painted on the flat run-in just before each module (the user, 2026-11-17), one word a
+line: every module ends on at least ``EXIT_RUNOUT`` of flat platform (the run and the lateral
+shift on their own), so the text, ending ``MODULE_LABEL_GAP`` before the module, fits. The run
+has its own "Run" at its start and no label."""
+MODULE_LABEL_GAP = 0.1
+
+
+def module_label(name: str, c: Cursor, index: int) -> list[Box]:
+    """``MODULE_LABELS[name]`` painted before the module about to be built at cursor ``c``, its
+    first word on the far line (seen from the right, the upper one), the longest word at most
+    EXIT_RUNOUT - MODULE_LABEL_GAP long. Nothing for a module without a label."""
+    words = MODULE_LABELS.get(name, "").split()
+    marks = []
+    for row, word in enumerate(reversed(words)):
+        marks.extend(paint_text(f"module_label_{index}_{row}", word, c.x - MODULE_LABEL_GAP, c, align="end",
+                                width=0.085, height=0.2, gap=0.03, stroke=0.012, row=row))
+    return marks
+
+
 def mod_run(rng, d, c: Cursor) -> ModuleOutput:
-    """A flat sprint, 6-10 m: room to reach top speed (it was 2-4 m, under 2 s at speed and mostly
-    accelerating). Its waypoints ask for the course's sampled speed plus 0.5 m/s at d = 0 to
-    1.0 m/s at d = 1, or the pace with the speed curriculum. With ``RUN_CLOCK_SHARE`` set it
-    also runs against a clock."""
-    length = _lerp(6.0, 8.0, d) + rng.uniform(0.0, 2.0)
+    """A 6-20 m flat sprint with white distance marks every 5 m and room to reach top speed. Its
+    waypoints ask for the course's sampled speed plus 0.5 m/s at d = 0 to 1.0 m/s at d = 1, or
+    the pace with the speed curriculum. With ``RUN_CLOCK_SHARE`` set it also runs against a clock."""
+    length = float(rng.integers(60, 201) / 10.0)
     box = _platform(f"run_{c.index}", c.x, c.x + length, c.y, c.z, DEFAULT_WIDTH)
+    marks = []
+    for distance in range(5, int(length // 5) * 5 + 1, 5):
+        x = c.x + distance
+        marks.append(Box(f"run_marker_{c.index}_{distance}_line", (x, c.y, c.z + 0.006),
+                         (0.025, DEFAULT_WIDTH / 2.0, 0.003), material=None, rgba=TEXT_RGBA, visual=True))
+        # Its label ends 0.2 m before the line, along the right-hand edge like every other text.
+        marks.extend(paint_text(f"run_marker_{c.index}_{distance}", f"{distance}m", x - 0.2, c, align="end"))
+    marks.extend(paint_text(f"run_title_{c.index}", "Run", c.x + 0.4, c, align="start",
+                            width=0.3, height=0.45, gap=0.1, stroke=0.018))
     actors = []
     if RUN_CLOCK_SHARE is not None:
         actors.append(RunClockActor((c.x, c.x + length), c.y, c.z, _lerp(*RUN_CLOCK_SHARE, d)))
-    out = ModuleOutput([box], [(c.x + length * 0.5, c.y, c.z), (c.x + length, c.y, c.z)],
+    out = ModuleOutput([box, *marks], [(c.x + length * 0.5, c.y, c.z), (c.x + length, c.y, c.z)],
                        speed_boost=_lerp(0.5, 1.0, d), actors=actors)
     c.x += length
     return out
@@ -116,7 +243,10 @@ def mod_gap(rng, d, c: Cursor) -> ModuleOutput:
     # Up to about the longest stride the humanoid has: legs ~0.8 m, spread ~35 degrees each way
     # from the hip, is ~0.9 m foot to foot, a 0.8 m gap with each foot 5 cm off the edges
     # (``feet_edge``). It reached 1.73 m, a running long jump for a walker stepping 0.3-0.45 m.
-    gap = _lerp(0.3, 0.8, d) * rng.uniform(0.9, 1.1)
+    # To 1.2 m at d = 1 (the user's call, 2026-11-12, from 0.8 m): procedural_0.0.19 passed 95% of
+    # 0.8 m gaps at 4.7 m/s, a stride; 1.2 m asks for a real running jump. 1.2 m at d = 0 too
+    # (the user's call, 2026-11-15, from 0.3 m), so the width no longer scales with d.
+    gap = _lerp(1.2, 1.2, d) * rng.uniform(0.9, 1.1)
     landing = rng.uniform(1.6, 2.6)
     # Landing height against the take-off. Up to d = 0.5 it may sit up to 0.15 d higher (tapering
     # to level at 0.5) or 0.15 d lower. Beyond, the longer the gap the lower the landing, 0.20 to
@@ -191,7 +321,7 @@ def mod_hurdle(rng, d, c: Cursor) -> ModuleOutput:
     # the low curriculum levels stay near what the walker can step over: procedural_0.0.2
     # passed 15/15 at 0.20 m and 3/15 at 0.24 m, and with linear growth every hurdle along a
     # d=0.38 course was already 0.24-0.31 m.
-    height = _lerp(HURDLE_HEIGHT[0], HURDLE_HEIGHT[1], d**2)
+    height = _lerp(HURDLE_HEIGHT[0], HURDLE_HEIGHT[1], d**2) * c.height_scale
     boxes = [_platform(f"hurdle_run_{c.index}", c.x, c.x + length, c.y, c.z, DEFAULT_WIDTH)]
     wall_x = c.x + length / 2.0
     boxes.append(
@@ -203,8 +333,12 @@ def mod_hurdle(rng, d, c: Cursor) -> ModuleOutput:
             material=None,
         )
     )
+    # Stepped onto and over (``climb_starts.STEP_HURDLE``): its pose placed at the face.
+    actors = [StepActor(wall_x - 0.12, c.y, c.z + height, height, waypoint_xs=(wall_x + 0.8, c.x + length),
+                        stage_set="step_hurdle", reach=1.1, past=1.1)]  # the lift's body 0.56 m before, the step-down's 0.79 m past
     c.x += length
-    return ModuleOutput(boxes, [(wall_x + 0.8, c.y, c.z), (c.x, c.y, c.z)], exit_flat=length / 2.0 - 0.12)
+    return ModuleOutput(boxes, [(wall_x + 0.8, c.y, c.z), (c.x, c.y, c.z)], exit_flat=length / 2.0 - 0.12,
+                        actors=actors)
 
 
 def mod_stairs(rng, d, c: Cursor, direction: int = 1) -> ModuleOutput:
@@ -238,7 +372,9 @@ def mod_stairs_down(rng, d, c: Cursor) -> ModuleOutput:
 
 
 def mod_ramp(rng, d, c: Cursor) -> ModuleOutput:
-    angle = _lerp(8.0, 22.0, d) * (1 if rng.random() < 0.6 else -1)
+    # To 30 degrees at d = 1 (the user's call, 2026-11-12, from 22): procedural_0.0.19 passed 94%.
+    # The metal ramps' 0.6 friction just holds a foot at 30 degrees (tan 30 = 0.58).
+    angle = _lerp(8.0, 30.0, d) * (1 if rng.random() < 0.6 else -1)
     length = rng.uniform(2.5, 3.5)
     rise = length * np.tan(np.deg2rad(angle))
     cx = c.x + length / 2.0
@@ -326,7 +462,7 @@ def mod_climb(rng, d, c: Cursor) -> ModuleOutput:
     # underside, so above a 0.4 m rise no slot opens under the riser for a foot to slip into.
     # Grows with d², like the hurdle: procedural_0.0.2 climbed 0.20 m every time, 0.24 m 10/15
     # and 0.30 m 1/15.
-    rise = _lerp(CLIMB_RISE[0], CLIMB_RISE[1], d**2)
+    rise = _lerp(CLIMB_RISE[0], CLIMB_RISE[1], d**2) * c.height_scale
     x0 = c.x
     length = rng.uniform(2.0, 3.0)
     boxes = [
@@ -335,9 +471,284 @@ def mod_climb(rng, d, c: Cursor) -> ModuleOutput:
             thickness=rise + PLATFORM_THICKNESS, rgba=(0.4, 0.7, 0.9, 1.0), material=None,
         )
     ]
+    # Stepped up onto (``climb_starts.STEP_CLIMB``): its pose placed at the riser, scored on the way.
+    actors = [StepActor(x0, c.y, c.z + rise, rise, waypoint_xs=(x0 + 0.5, x0 + length), stage_set="step_climb",
+                        reach=1.1, past=0.7)]  # from the lift, 0.73 m before it, to the drive's body 0.38 m on
     c.x = x0 + length
     c.z += rise
-    return ModuleOutput(boxes, [(x0 + 0.5, c.y, c.z), (c.x, c.y, c.z)], exit_flat=length - 0.5)
+    return ModuleOutput(boxes, [(x0 + 0.5, c.y, c.z), (c.x, c.y, c.z)], exit_flat=length - 0.5, actors=actors)
+
+
+LEDGE_HEIGHT = (0.55, 1.55)
+"""Ledge height at ``d`` = 0 and 1, metres, linear in d: 0.05 m a level. To 1.55 m from 2026-11-09
+(the user's call; climb_0.0.18 climbed 39/40 at 1.35 m, then level 1.0), with Climb's height-scan
+rays started 0.5 m higher to read the taller tops (``ObservationCfg.scan_ray_lift``); until then
+0.04 m a level to 1.35 m, now d = 0.8. From 0.55 m since
+2026-11-06 (0.75 m is now d = 0.25): in climb_0.0.11-0.0.14 no climb from the run-up got a foot or
+knee onto a 0.75 m top (takeoff 0%, even from a recorded push's end with the knee 0.10 m over
+it), where on 0.55 m the hips stand 0.24 m over the top and a knee steps on with no lift. Before,
+from 0.75 m, 1.7x the 0.43 m the legs climb alone, where the hands reach the top from standing with the arms near straight and the
+shoulders already over a press, to 1.35 m (the user's cap, 2026-10-26), where it takes a jump and
+press. 1.0 m (the start from 2026-10-26 to 10-29) was d = 0.42, now 0.56. 1.35 m is also the highest top the
+height scan reads from a standing robot (its rays start 0.1 m above the 1.27 m torso); a taller one
+reads as a wall. Lowered back to 0.75 m (2026-10-29): in five runs from 1.0 m no whole climb passed,
+so the level never moved. procedural_0.0.15 at 0.75 m only leaned its forearms on the top and
+stalled (36M steps, level 0 most of the run), under Procedural's speed-tracking rewards, which
+stall at the edge in APEX (2026) too, and with no stage starts; APEX trains 0.55-0.85 m on a G1
+whose legs are 0.7 m (ours 0.8 m)."""
+LEDGE_TOP_WAYPOINT = 1.0
+"""Metres past the edge of the ledge's top waypoint, an on-top one: reached only with a foot on
+the top and the torso at standing height over it, and from the wall's foot (the torso at least
+0.1 m short of the riser) 1.1 m away, beyond the 0.7 m radius even leaning over. At 0.6 m a robot
+on the floor leaning over a 0.75 m top reached it (2026-10-27), with the climb's relaxed height
+floor then counting as standing."""
+LEDGE_ASSIST_SHARE = 0.6
+"""The ledge's lift on ledges up to ``LEDGE_ASSIST_FULL`` high, as a share of the robot's weight,
+while a forearm or hand is on the top (``AirLiftActor`` with ``arms_on_top``): falling linearly
+to nothing at ``LEDGE_ASSIST_UNTIL``, so from a 1.05 m ledge up the arms and legs do it all (by
+height since the ledges start at 0.55 m, 2026-11-06, as it was by level from 0.75 m). HoST (2025)
+started a G1's stand-up at 200 N, about 0.6 of its weight, and stepped it down on success;
+here the per-skill level does the stepping. Never enough to float the robot."""
+LEDGE_ASSIST_FULL = 0.75
+LEDGE_ASSIST_UNTIL = 1.05
+LEDGE_START_GAP = 0.45
+"""Metres between the riser and the torso at a practice start: the arms' default pose reaches
+0.40 m ahead, so the hands start just short of the wall (APEX started 0.15-0.35 m from the edge
+of a G1's platform)."""
+LEDGE_PIT_LENGTH = 1.0
+"""Metres of floor before the riser, a block of its own (``ledge_run_pit_<i>``), that drop away to
+a pit for a climb started over one (``climb_starts.OVER_PIT``, ``LedgeActor.open_pit``); level with
+the rest of the run-in otherwise."""
+
+
+def mod_ledge(rng, d, c: Cursor) -> ModuleOutput:
+    """A full-width wall from just under the hip to 1.55 m high, to climb with the arms: hands on
+    top, press or pull up, a knee on, stand. There is no way round it and no way to step up it (climbs stop at
+    0.43 m). In training from 2026-10-27 (Procedural: weight 3, last in the course below level 0.5).
+
+    Its waypoints: one on the floor 1 m before the wall, the run-in, then the top waypoint
+    ``LEDGE_TOP_WAYPOINT`` past the edge, reached only standing on the top, so the planar
+    radius never counts it from the foot of the wall. With it active, ``vertical_progress`` pays
+    the torso's rise to standing height on the top, and ``ledge_ratchet`` charges every step
+    that neither lifts the torso nor brings it closer than ever. Its ``LedgeActor`` relaxes the
+    height and tilt terminations near it and holds the speed command at 0 at the wall; a lift
+    helps while the arms are on the top at low levels (``LEDGE_ASSIST_SHARE``); training may
+    start an episode at its foot (``EventCfg.module_start_share``)."""
+    rise = _lerp(LEDGE_HEIGHT[0], LEDGE_HEIGHT[1], d)
+    run_in = rng.uniform(2.0, 2.5)
+    x0 = c.x + run_in
+    length = rng.uniform(2.0, 3.0)
+    boxes = [
+        _platform(f"ledge_run_{c.index}", c.x, x0 - LEDGE_PIT_LENGTH, c.y, c.z, DEFAULT_WIDTH),
+        _platform(f"ledge_{c.index}", x0, x0 + length, c.y, c.z + rise, DEFAULT_WIDTH,
+                  thickness=rise + PLATFORM_THICKNESS, rgba=(0.85, 0.55, 0.2, 1.0), material=None, wall=True),
+        _platform(f"ledge_run_pit_{c.index}", x0 - LEDGE_PIT_LENGTH, x0, c.y, c.z, DEFAULT_WIDTH),
+    ]
+    waypoints = [(x0 - 1.0, c.y, c.z), (x0 + LEDGE_TOP_WAYPOINT, c.y, c.z + rise), (x0 + length, c.y, c.z + rise)]
+    actors = [LedgeActor(x0, c.y, c.z + rise, rise, waypoint_x=x0 + LEDGE_TOP_WAYPOINT,
+                         past=LEDGE_TOP_WAYPOINT + 0.6, pit=f"ledge_run_pit_{c.index}")]
+    share = LEDGE_ASSIST_SHARE * float(np.clip((LEDGE_ASSIST_UNTIL - rise) / (LEDGE_ASSIST_UNTIL - LEDGE_ASSIST_FULL), 0.0, 1.0))
+    if share > 0.0:  # from the torso at the wall to past the top waypoint
+        actors.append(AirLiftActor((x0 - 0.6, x0 + LEDGE_TOP_WAYPOINT + 0.4), c.z + rise, share=share,
+                                   below=rise, arms_on_top=True))
+    starts = [(1, (x0 - LEDGE_START_GAP, c.y, c.z))]  # at the wall's foot, heading for the top
+    c.x = x0 + length
+    c.z += rise
+    return ModuleOutput(boxes, waypoints, actors=actors, exit_flat=length - LEDGE_TOP_WAYPOINT, on_top=(1,),
+                        starts=starts)
+
+
+CAT_LEAP_GAP = (1.125, 2.4)
+"""Cat leap: metres of open pit from the take-off edge to the wall at ``d`` = 0 and 1 (linear):
+the level grows the leap. 1.125 m at d = 0 (the user, 2026-11-15: 25% shorter than 1.5 m). 1.5 m
+at d = 0 (the user, 2026-11-15; 0.8 m until then): over 0.8 m
+cat_leap_0.0.5 met the wall with its hands 0.34 m over the top, its feet pushed it off, and it
+gripped 0.16-0.3 m back with its hips against the face; falling further, its hands came down on
+the lip (0.02 m at 1.0 m, 0.00 m at 1.4 m) and its hips 0.5-0.8 m under the top, near the hang's
+0.69 m, though the same policy caught 7/10 at 1.4 m, against the wall at -3.3 m/s. 2.4 m at
+d = 1 (the user, 2026-11-15; 2.2 m until then, which cat_leap_0.0.6 caught 18/20 at d = 0.5). 2.2 m
+is a long jump at the 2.6 m/s run-up (``tasks.cat_leap_cfg``) off a take-off 0.4 m higher
+(``CAT_LEAP_RISE``): thrown ~2.1 m/s up, the body peaks ~0.24 m over running height and falls
+under the top so it arrives hanging with its feet on the face."""
+CAT_LEAP_RISE = (1.2, 0.8)
+"""Cat leap: the wall's top above the take-off floor at ``d`` = 0 and 1 (linear): chest height
+at first, then the take-off rises towards the top as the gap grows (the user, 2026-11-13), so the
+longer leap falls into the catch. It was 0.9-1.5 m until 2026-11-13 (at 1.5 m a climb, not a
+leap), then 1.0-1.2 m."""
+CAT_LEAP_FACE = 1.6
+"""Metres the wall's face reaches below the take-off floor, so the braced feet always find it
+(they land 0.6-0.9 m under the top)."""
+
+
+def mod_cat_leap(rng, d, c: Cursor) -> ModuleOutput:
+    """A cat leap (arm jump, 2026-11-12): a run-up to an edge, an open pit, and a wall across it to
+    jump at, catch the top with the hands and brace the feet on its face, then climb out as from a
+    ledge. Built like a ledge (its ``LedgeActor``: grip, climbing rules, top waypoint reached only
+    standing on the top), but with a pit before the riser that never closes and the wall's face
+    running ``CAT_LEAP_FACE`` below the take-off floor. A fall into the pit ends the episode as a
+    fall off the course. In the default mix from 2026-11-15, taught by the CatLeap specialist."""
+    gap = _lerp(*CAT_LEAP_GAP, d)
+    rise = _lerp(*CAT_LEAP_RISE, d)
+    run_in = rng.uniform(3.0, 4.0)
+    edge = c.x + run_in
+    x0 = edge + gap
+    length = rng.uniform(2.0, 3.0)
+    boxes = [
+        _platform(f"cat_leap_run_{c.index}", c.x, edge, c.y, c.z, DEFAULT_WIDTH),
+        _platform(f"cat_leap_wall_{c.index}", x0, x0 + length, c.y, c.z + rise, DEFAULT_WIDTH,
+                  thickness=rise + CAT_LEAP_FACE, rgba=(0.55, 0.35, 0.75, 1.0), material=None, wall=True),
+    ]
+    waypoints = [(edge - 0.3, c.y, c.z), (x0 + LEDGE_TOP_WAYPOINT, c.y, c.z + rise), (x0 + length, c.y, c.z + rise)]
+    actors = [LedgeActor(x0, c.y, c.z + rise, rise, waypoint_x=x0 + LEDGE_TOP_WAYPOINT,
+                         past=LEDGE_TOP_WAYPOINT + 0.6, takeoff_x=edge, stage_set="cat_leap",
+                         edge_catch=True)]
+    # 2 m before the edge, heading for the top: where stage starts find the wall (``EventCfg.
+    # climb_stage_share``), and a module start would run in from (CatLeap does not use those).
+    starts = [(1, (edge - 2.0, c.y, c.z))]
+    c.x = x0 + length
+    c.z += rise
+    return ModuleOutput(boxes, waypoints, actors=actors, exit_flat=length - LEDGE_TOP_WAYPOINT, on_top=(1,),
+                        starts=starts)
+
+
+WALL_RUN_GAP = (1.2, 2.0)
+"""The wall run's pit, metres along the run at d = 0 and 1 (the user, 2026-11-18). From 1.2 m at
+d = 0 since 2026-11-19 (the user), the pit the poses were made on: 0.5 m until then, and
+wall_run_0.0.2 learned to dive across it from the run-up, its torso landing on the far platform
+and a flailing foot brushing the wall, which paid the waypoints a wall run would."""
+WALL_RUN_FACE = 0.8
+"""The wall's face, metres to the left of the course's centre line: inside the 2.4 m platforms,
+so the run-up and the landing reach it."""
+WALL_RUN_HEIGHT = 2.0
+"""The wall's top over the platforms."""
+WALL_RUN_DEPTH = PLATFORM_THICKNESS
+"""How far the wall runs down below the platforms' tops: to their undersides (the user, 2026-11-19;
+1.5 m, hanging 1.1 m below them, until then)."""
+WALL_RUN_ON_WALL_RISE = 0.9
+"""The on-the-wall waypoint's height over the platforms (the user, 2026-11-19): high, so its
+command (waypoint minus pelvis, ~0.35 m under the pelvis on the run-up) reads up the wall, not as
+one more floor waypoint across a gap (~1.25 m under it). At 0.2 m it read 1.05 m under, and
+wall_run_0.0.1 never left the run-up for the wall. The foot rule counts from the platform, not
+from it (``ParkourEnv.WALL_FOOT_OVER``). ``vertical_progress`` pays rising toward its standing
+height, 0.7 m over the wall poses' pelvis: at most ~0.7 a run."""
+WALL_RUN_APPROACH_OFF = WALL_RUN_LINE
+"""Metres off the face of the run-up's last waypoint, before the pit: on the run-up's line, the
+take-off's (``climb_starts.WALL_RUN_LINE``, 0.45 m; the user, 2026-11-20). 0.3 m from 2026-11-19 so
+the height scan (0.4 m to either side) saw the wall from it, but that was closer than any pose and
+wall_run_0.0.3 ran along the wall with its arm on it; the scan's forward rays reach the face again
+once the take-off turns the body toward it. 0.45 m before 2026-11-19."""
+WALL_RUN_ON_WALL_OFF = 0.1
+"""Metres off the face of the on-the-wall waypoint: nearly on it, so the run-up's progress, heading
+and speed terms all point into the wall (~12 deg off the line where the run-up's waypoint is reached,
+~16 at the last stride, ~20 at the take-off). It is reached by a foot on the wall alone, at any
+distance (``ParkourEnv._advance_waypoint``, 2026-11-20), so its place only steers. 0.55 m (the wall poses' line) for wall_run_0.0.4, 0.1 m farther out than the
+run-up's line: it read "run straight on", and 0.0.4 jumped the pit beside the wall without touching
+it (the user, 2026-11-20). 0.3 m until that day."""
+WALL_RUN_THICKNESS = 0.4
+"""The wall's thickness back from its face (the user, 2026-11-19: 60% thinner than the 1.0 m
+wall_run_0.0.2 and 0.0.3 trained on; 0.2 m before that). The scan reaches 0.1 m into it from the
+run-up's last waypoint, so it still reads one wall there; turned toward it on the wall, its
+forward rays can pass the back and read the drop behind."""
+WALL_RUN_LAND_WAYPOINT = 0.8
+"""Metres onto the landing platform of the wall run's last waypoint: past the landing pose's foot."""
+WALL_RUN_SIDE: int | None = None
+"""The wall's side, 1 left and -1 right; None (training) either at random. Its poses are made on the
+left (scripts/make_climb_keyframes.py sets 1)."""
+
+
+def _upright_quat(normal_xy) -> tuple[float, float, float, float]:
+    """A (w, x, y, z) quaternion standing a plane upright (euler 90, 0, 0: facing -y) and turning
+    it about z to face the horizontal ``normal_xy``: its texture's x runs along the face and its y
+    up, so brick courses lie level and the graffiti reads upright on every side."""
+    half = np.arctan2(normal_xy[0], -normal_xy[1]) / 2.0
+    return tuple(float(q) for q in np.sqrt(0.5) * np.array([np.cos(half), np.cos(half), np.sin(half), np.sin(half)]))
+
+
+def _brick_skin(name: str, x0: float, x1: float, face: float, side: int, z0: float, z1: float) -> list[Box]:
+    """Brick planes (``scene.VISUAL_ASSETS``) 2 mm off every face of the wall from ``x0`` to ``x1``,
+    ``z0`` to ``z1``, its face at ``face`` and ``WALL_RUN_THICKNESS`` back from it on ``side``:
+    the face, the back, both ends and the top (the user, 2026-11-19: the face's until then)."""
+    off, t = 0.002, WALL_RUN_THICKNESS
+    mid_x, mid_y, mid_z = (x0 + x1) / 2.0, face + side * t / 2.0, (z0 + z1) / 2.0
+    half_x, half_y, half_z = (x1 - x0) / 2.0, t / 2.0, (z1 - z0) / 2.0
+    planes = [  # (part, centre, half extents along the plane's x and y, outward normal in xy or None)
+        ("", (mid_x, face - side * off, mid_z), (half_x, half_z), (0.0, -side)),
+        ("_back", (mid_x, face + side * (t + off), mid_z), (half_x, half_z), (0.0, side)),
+        ("_near", (x0 - off, mid_y, mid_z), (half_y, half_z), (-1.0, 0.0)),
+        ("_far", (x1 + off, mid_y, mid_z), (half_y, half_z), (1.0, 0.0)),
+        ("_top", (mid_x, mid_y, z1 + off), (half_x, half_y), None),
+    ]
+    return [Box(f"wall_run_brick{part}_{name}", pos=pos, size=(*half, 0.1), shape="plane", material="WallBrick",
+                visual=True, quat=None if normal is None else _upright_quat(normal))
+            for part, pos, half, normal in planes]
+
+
+WALL_RUN_BEFORE, WALL_RUN_AFTER = 1.5, 1.0
+"""Metres the wall runs on before the pit and past it (the user, 2026-11-19: longer along the
+course; 1.0 and 0.4 until then): with ``WALL_RUN_GAP`` 3.0 m long at d = 0 and 4.5 m at d = 1."""
+WALL_ART_SIZE = (1.8, 0.9)
+"""The graffiti piece on the wall's face, metres long and high (``scene.VISUAL_ASSETS``,
+scripts/make_wall_art.py): centred on the wall, which is at least 3.0 m long, its top 0.1 m
+under the wall's."""
+WALL_RUN_BRICK_RGBA = (0.52, 0.24, 0.17, 1.0)
+"""The wall's own colour, a brick red: its top and ends, and its face where nothing renders the
+brick (``WALL_ART_SIZE``'s decoration)."""
+
+
+def mod_wall_run(rng, d, c: Cursor) -> ModuleOutput:
+    """A horizontal wall run (2026-11-18, the user; not in any task yet): a run-up, an open pit
+    ``WALL_RUN_GAP`` long, and a wall along its left side from ``WALL_RUN_BEFORE`` before the pit to ``WALL_RUN_AFTER`` past it,
+    to run across on (``climb_starts.WALL_RUN_STAGES``: take off from the outside foot, plant the
+    inside foot and hand on the wall, stride along it leaning out over the pit, push off to the
+    landing). Waypoints (the user, 2026-11-19): on the run-up close to the wall before the pit, on
+    the wall over the pit's middle (reached only with a foot on the face over the pit, so the pit
+    is not simply jumped), ``WALL_RUN_LAND_WAYPOINT`` onto the landing platform, and the module's end,
+    the landing platform's, as every module's last waypoint is. A fall into the
+    pit ends the episode as a fall off the course. Its stage poses are placed by a ``StepActor``
+    at the pit's start and the wall's face, stretched to the pit's length (``pit``).
+
+    The wall is on the left or the right at random (the user, 2026-11-19; ``WALL_RUN_SIDE`` pins
+    it), its poses, made on the left, mirrored to a right wall's (``StepActor.mirror``), so both are
+    run for real, not only in SymmetricPPO's mirrored samples, and Procedural's student sees both."""
+    gap = _lerp(*WALL_RUN_GAP, d)
+    run_in = rng.uniform(4.0, 5.0)  # room to reach 5 m/s (3-4 m until 2026-11-19)
+    edge = c.x + run_in
+    x0 = edge + gap
+    # Long enough that the module's end, its last waypoint, lies a metre and a waypoint radius past
+    # the wall's end, as every module's lies past its last hazard (2.4-3.0 m until 2026-11-19).
+    landing = rng.uniform(2.8, 3.2)
+    side = 1 if rng.random() < 0.5 else -1  # drawn always, so pinning it leaves the rest as drawn
+    side = WALL_RUN_SIDE or side
+    face = c.y + side * WALL_RUN_FACE
+    wall_x0, wall_x1 = edge - WALL_RUN_BEFORE, x0 + WALL_RUN_AFTER
+    boxes = [
+        _platform(f"wall_run_run_{c.index}", c.x, edge, c.y, c.z, DEFAULT_WIDTH),
+        _platform(f"wall_run_land_{c.index}", x0, x0 + landing, c.y, c.z, DEFAULT_WIDTH),
+        Box(f"wall_run_wall_{c.index}",
+            pos=((wall_x0 + wall_x1) / 2.0, face + side * WALL_RUN_THICKNESS / 2.0,
+                 c.z + (WALL_RUN_HEIGHT - WALL_RUN_DEPTH) / 2.0),
+            size=((wall_x1 - wall_x0) / 2.0, WALL_RUN_THICKNESS / 2.0, (WALL_RUN_HEIGHT + WALL_RUN_DEPTH) / 2.0),
+            rgba=WALL_RUN_BRICK_RGBA, material=None, wall=True),
+        # The wall's decoration (2026-11-19, the user): brick on every side, and a graffiti piece
+        # on the face, drawn just off the wall when rendering, never in training. The piece's
+        # runner and chevrons point the way along the run on either side.
+        *_brick_skin(str(c.index), wall_x0, wall_x1, face, side, c.z - WALL_RUN_DEPTH, c.z + WALL_RUN_HEIGHT),
+        Box(f"wall_run_art_{c.index}", pos=((wall_x0 + wall_x1) / 2.0, face - side * 0.004,
+                                             c.z + WALL_RUN_HEIGHT - 0.1 - WALL_ART_SIZE[1] / 2.0),
+            size=(WALL_ART_SIZE[0] / 2.0, WALL_ART_SIZE[1] / 2.0, 0.1), shape="plane",
+            material="WallGraffiti" if side > 0 else "WallGraffitiRight", visual=True, quat=_upright_quat((0.0, -side))),
+    ]
+    waypoints = [(edge - 0.4, face - side * WALL_RUN_APPROACH_OFF, c.z),
+                 (edge + gap / 2.0, face - side * WALL_RUN_ON_WALL_OFF, c.z + WALL_RUN_ON_WALL_RISE),
+                 (x0 + WALL_RUN_LAND_WAYPOINT, c.y, c.z), (x0 + landing, c.y, c.z)]
+    # Its poses placed at the pit's start and the wall's face, from the take-off's body 0.23 m
+    # before the edge (and the run-up's last metre) to the landing's 0.69 m past the pit.
+    actors = [StepActor(edge, face, c.z, 0.0, waypoint_xs=tuple(w[0] for w in waypoints), stage_set="wall_run",
+                        reach=1.0, past=gap + 1.2, pit=gap, mirror=side < 0)]
+    starts = [(0, (edge - 2.0, c.y, c.z))]
+    c.x = x0 + landing
+    return ModuleOutput(boxes, waypoints, actors=actors, exit_flat=landing - WALL_RUN_LAND_WAYPOINT, on_wall=(1,),
+                        starts=starts)
 
 
 def mod_lateral_shift(rng, d, c: Cursor) -> ModuleOutput:
@@ -362,14 +773,18 @@ def mod_rubble(rng, d, c: Cursor) -> ModuleOutput:
     # 8 blocks at d = 0 to 24 at 1 over the 3 m x 2 m field (it was 4 to 12, which
     # procedural_0.0.4 crossed 16/16 at d = 0.6): about 4 per square metre at d = 1, so a
     # straight line through the field meets several.
+    # From 2026-11-12 (the user's call; procedural_0.0.19 passed 87% at d = 1): blocks up to
+    # 0.30 m (0.20 before) and tilted up to 20 degrees about both level axes, so a top is a slope
+    # to land a foot on, not a flat step. Tilted blocks dip a corner into the floor.
     for i in range(int(_lerp(8, 24, d))):
-        h = rng.uniform(0.04, 0.04 + 0.16 * d)
+        h = rng.uniform(0.04, 0.04 + 0.26 * d)
+        tilt = 20.0 * d
         boxes.append(
             Box(
                 f"rubble_{c.index}_{i}",
                 pos=(rng.uniform(c.x + 0.5, c.x + field - 0.5), c.y + rng.uniform(-1.0, 1.0), c.z + h / 2),
                 size=(rng.uniform(0.1, 0.3), rng.uniform(0.1, 0.3), h / 2),
-                euler=(0.0, 0.0, rng.uniform(0, 90)),
+                euler=(rng.uniform(-tilt, tilt), rng.uniform(-tilt, tilt), rng.uniform(0, 90)),
                 rgba=(0.45, 0.42, 0.4, 1.0),
                 material=None,
             )
@@ -490,13 +905,14 @@ ROPE_RGBA = (0.72, 0.6, 0.4, 1.0)
 
 
 def mod_spinning_barrel(rng, d, c: Cursor) -> ModuleOutput:
-    """One to three barrels lying across a pit, free to spin on fixed axles.
+    """One to eight barrels lying across a pit, free to spin on fixed axles: seven from d = 0.85,
+    eight at d = 1 (the user's call, 2026-11-12, up from three, so the top level is a long roll).
 
     A foot pushing on a barrel's side turns it, so the robot has to step onto the crest and
     off again before it rolls away underfoot. Narrower, lighter-damped barrels at higher ``d``.
     """
     radius = 0.35
-    count = int(np.floor(_lerp(1, 3, d) + 0.5))  # halves up: round() would make 2.5 barrels 2
+    count = int(np.floor(_lerp(1, 7.5, d) + 0.5))  # halves up: round() would make 2.5 barrels 2
     width = _lerp(2.0, 1.2, d)
     damping = _lerp(25.0, 4.0, d)
     gap = 0.04
@@ -682,7 +1098,7 @@ TRAMPOLINE_RAMP_ANGLE = 10.0
 """Degrees the landing ramp beyond the slot rises, over 0.8 m (0.14 m)."""
 TRAMPOLINE_SLOT = (0.2, 0.25)
 """Width in m of the open slot between the bed and the landing, at ``d`` = 0 and 1: at least
-one 0.2 m scan row, so the scan always sees it, and narrower than the 0.27 m shortest gap."""
+one 0.2 m scan row, so the scan always sees it, and narrower than the 1.08 m shortest gap."""
 
 
 def mod_trampoline(rng, d, c: Cursor) -> ModuleOutput:
@@ -1085,9 +1501,10 @@ Standing with its arms out it is 0.78 m across (shoulders at +-0.17 m), running 
 AIR_VENT_TOP = (0.0, 2.0)
 """Metres of flat duct at the top of the ramp, before the outlet, at ``d`` = 0 and 1: the level
 lengthens the crawl without raising the drop at the ledge (a longer 15-degree ramp would)."""
-AIR_VENT_LIFT_SHARE = (0.5, 0.8)
-"""The updraft's strongest push as a share of the robot's weight at ``d`` = 0 and 1: more help
-after a longer duct, never enough to float it."""
+AIR_VENT_LIFT_SHARE = (0.8, 0.5)
+"""The updraft's strongest push as a share of the robot's weight at ``d`` = 0 and 1: most help at
+the start, fading as the level rises, as the ledge's climbing assist does (the user, 2026-11-02;
+0.5 to 0.8 until then), never enough to float it."""
 
 
 def _frame_quat(across, out) -> tuple[float, float, float, float]:
@@ -1175,7 +1592,9 @@ def mod_air_vent(rng, d, c: Cursor) -> ModuleOutput:
     xb = xa + funnel_in  # the inlet ends, the ramp and its roof start
     xc = xb + length  # the ramp ends
     xd = xc + _lerp(*AIR_VENT_TOP, d)  # the flat duct at the ramp's top ends, the duct opens
-    upper = xd - xc > 1e-6  # that flat duct is there (not at d = 0)
+    # That flat duct is there (not near d = 0): sizes are written to 0.1 mm, so a few-micron duct
+    # (a review draw near 0) wrote a zero-size box and MuJoCo refused the course mid-run (0.0.15).
+    upper = xd - xc > 0.01
     ledge = xd + AIR_VENT_LEDGE  # the ledge's edge, where the floor drops back to the inlet's level
     end = ledge + EXIT_RUNOUT
     wall_t, plate_t = 0.12, 0.06
@@ -1304,6 +1723,7 @@ MODULES: dict[str, Callable[..., ModuleOutput]] = {
     "beam": mod_beam,
     "tunnel": mod_tunnel,
     "climb": mod_climb,
+    "ledge": mod_ledge,
     "lateral_shift": mod_lateral_shift,
     "rubble": mod_rubble,
     "water_tank": mod_water_tank,
@@ -1317,16 +1737,35 @@ MODULES: dict[str, Callable[..., ModuleOutput]] = {
     "tilt_passage": mod_tilt_passage,
     "ball_balance": mod_ball_balance,
     "air_vent": mod_air_vent,
+    "cat_leap": mod_cat_leap,
+    "wall_run": mod_wall_run,
 }
 
-EXPERIMENTAL_SKILLS = ("trampoline",)
+EXPERIMENTAL_SKILLS = ("trampoline", "wall_run")
+"""Modules courses only get when asked for by name in ``skills``, not by default. The ledge was
+one from 2026-10-28 (in Procedural's mix 2026-10-27 only, procedural_0.0.15) to 2026-11-10, while
+the Climb task trained it alone; it is back in the default mix by distillation (tasks.parkour_cfg).
+The cat leap likewise from 2026-11-12, while CatLeap trained it alone, to 2026-11-15. The wall run
+from 2026-11-18, its poses made, its task not yet built."""
 INTRODUCED_SKILLS = (
     "water_tank", "icy_slide", "spinning_barrel", "wind_turbine", "crumbling_bridge",
     "sliding_elevator", "seesaw", "tilt_passage", "ball_balance", "air_vent",
 )
 """Experimental until 2026-10-17, now in the default mix (Procedural trains them at weight 0.3)."""
-"""Modules courses only get when asked for by name in ``skills``, not by default."""
 DEFAULT_SKILLS = tuple(name for name in MODULES if name not in EXPERIMENTAL_SKILLS)
+
+
+def _review_level(rng: np.random.Generator, level: float, weights: np.ndarray | None = None) -> float:
+    """An easier level than ``level`` to review: uniform below it, or with ``weights``, one per
+    equal band of [0, 1] (``ParkourEnv._review_weights``), a band below it drawn by weight and
+    then uniform inside it, short of the level."""
+    if weights is None:
+        return float(rng.uniform(0.0, level))
+    width = 1.0 / len(weights)
+    below = int(np.ceil(level / width - 1e-9))  # the bands that start under the level
+    w = np.asarray(weights[:below], dtype=float)
+    band = int(rng.choice(below, p=w / w.sum()))
+    return float(rng.uniform(band * width, min((band + 1) * width, level)))
 
 
 def make_parkour(
@@ -1340,8 +1779,12 @@ def make_parkour(
     pit_depth: float = 4.0,
     skill_difficulty: dict[str, float] | None = None,
     review_share: float = 0.0,
+    review_shares: dict[str, float] | None = None,
     preview_share: float = 0.0,
     preview_range: float = 0.1,
+    review_weights: dict[str, np.ndarray] | None = None,
+    trailing_skills: dict[str, float] | None = None,
+    skill_height_scale: dict[str, float] | None = None,
 ) -> TerrainSpec:
     """Sample a parkour course by chaining random skill modules: ``num_modules`` at difficulty 0,
     ``num_modules_growth`` more at difficulty 1, rounded to the nearest whole module.
@@ -1353,9 +1796,18 @@ def make_parkour(
     top height (0.35 m at d = 0.7) almost never appeared.
 
     For practice around the levels, ``review_share`` of the modules are built at a random easier
-    level (uniform below the skill's) and ``preview_share`` up to ``preview_range`` above it;
+    level (uniform below the skill's), or a skill's own share in ``review_shares``, and
+    ``preview_share`` up to ``preview_range`` above it;
     ``TerrainSpec.module_kinds`` records which, since only modules at the level count toward
-    the skill's promotion.
+    the skill's promotion, and ``module_levels`` each one's level. A skill in ``review_weights``
+    draws its easier level by band instead (``_review_level``).
+
+    ``skill_height_scale`` multiplies a skill's obstacle heights; by default every skill is 1.
+    ``trailing_skills`` maps a skill to a level below which its modules go to the end of the
+    course, after the rest, in the order drawn: a skill the robot cannot pass yet ends every
+    course it is in, so drawn in place it cut the practice of every module after it (a ledge at
+    a third of the modules left ~1.9 of a course's other ~5.3 modules tried). Courses without
+    one are drawn and built exactly as before.
     """
     difficulty = float(np.clip(difficulty, 0.0, 1.0))
     skill_difficulty = skill_difficulty or {}
@@ -1363,6 +1815,13 @@ def make_parkour(
     unknown = set(skills) - set(MODULES)
     if unknown:
         raise KeyError(f"unknown parkour skills {sorted(unknown)}; available: {sorted(MODULES)}")
+    skill_height_scale = skill_height_scale or {}
+    invalid_scales = {
+        skill: scale for skill, scale in skill_height_scale.items()
+        if skill not in ("hurdle", "climb") or not np.isfinite(scale) or scale <= 0.0
+    }
+    if invalid_scales:
+        raise ValueError(f"invalid skill height scales {invalid_scales}; only positive hurdle/climb scales are supported")
 
     probs = None
     if skill_weights:
@@ -1378,35 +1837,57 @@ def make_parkour(
     waypoints: list[tuple[float, float, float]] = [(start_pad_length, 0.0, 0.0)]
     boosts: list[float] = [0.0]
     exit_flats: list[float] = [start_pad_length]  # the start pad, flat from the spawn point
+    on_top: list[bool] = [False]
+    on_wall: list[bool] = [False]
+    starts: list[tuple[int, tuple[float, float, float]]] = []
     owners: list[int] = [0]  # the start pad's
     kinds: list[str] = ["pad"]
+    levels: list[float] = [0.0]
     water: list[WaterVolume] = []
     bodies: list[TerrainBody] = []
     actors: list = []
     module_names: list[str] = ["start_pad"]
 
-    for i in range(num_modules):
-        cursor.index = i
-        name = str(rng.choice(skills, p=probs))
-        local_d = float(np.clip(skill_difficulty.get(name, difficulty), 0.0, 1.0))
-        kind = "level"
-        if review_share or preview_share:  # no draw otherwise, so such courses stay as they were
-            draw = rng.random()
-            if draw < review_share and local_d > 0.0:
-                local_d, kind = float(rng.uniform(0.0, local_d)), "review"
-            elif review_share <= draw < review_share + preview_share and local_d < 1.0:
-                local_d, kind = float(min(1.0, local_d + rng.uniform(0.0, preview_range))), "preview"
+    trailing_skills = trailing_skills or {}
+    deferred: list[tuple[str, float, str]] = []
+
+    def place(name: str, local_d: float, kind: str) -> None:
+        cursor.index = len(module_names) - 1
+        cursor.height_scale = skill_height_scale.get(name, 1.0)
         kinds.append(kind)
+        levels.append(local_d)
+        boxes.extend(module_label(name, cursor, len(module_names)))
         out = MODULES[name](rng, local_d, cursor)
         boxes.extend(out.boxes)
         waypoints.extend(out.waypoints)
         boosts.extend([out.speed_boost] * len(out.waypoints))
         exit_flats.extend([0.0] * (len(out.waypoints) - 1) + [out.exit_flat])
+        starts.extend((len(waypoints) - len(out.waypoints) + i, xyz) for i, xyz in out.starts)
+        on_top.extend(i in out.on_top for i in range(len(out.waypoints)))
+        on_wall.extend(i in out.on_wall for i in range(len(out.waypoints)))
         owners.extend([len(module_names)] * len(out.waypoints))
         water.extend(out.water)
         bodies.extend(out.bodies)
         actors.extend(out.actors)
         module_names.append(name)
+
+    for _ in range(num_modules):
+        name = str(rng.choice(skills, p=probs))
+        local_d = float(np.clip(skill_difficulty.get(name, difficulty), 0.0, 1.0))
+        kind = "level"
+        share = (review_shares or {}).get(name, review_share)
+        if share or preview_share:  # no draw otherwise, so such courses stay as they were
+            draw = rng.random()
+            if draw < share and local_d > 0.0:
+                local_d, kind = _review_level(rng, local_d, (review_weights or {}).get(name)), "review"
+            elif share <= draw < share + preview_share and local_d < 1.0:
+                local_d, kind = float(min(1.0, local_d + rng.uniform(0.0, preview_range))), "preview"
+        if skill_difficulty.get(name, difficulty) < trailing_skills.get(name, -1.0):
+            deferred.append((name, local_d, kind))  # built last, after the modules it would end
+        else:
+            place(name, local_d, kind)
+    for name, local_d, kind in deferred:
+        place(name, local_d, kind)
 
     boxes.append(
         _platform("finish_pad", cursor.x, cursor.x + 2.5, cursor.y, cursor.z, 3.0, material="grid")
@@ -1414,6 +1895,8 @@ def make_parkour(
     waypoints.append((cursor.x + 2.0, cursor.y, cursor.z))
     boosts.append(0.0)
     exit_flats.append(0.0)
+    on_top.append(False)  # the finish has its own standing check
+    on_wall.append(False)
     owners.append(-1)  # the finish pad's
 
     return TerrainSpec(
@@ -1426,6 +1909,9 @@ def make_parkour(
         waypoint_speed_boost=np.asarray(boosts, dtype=np.float64),
         waypoint_exit_flat=np.asarray(exit_flats, dtype=np.float64),
         waypoint_modules=np.asarray(owners, dtype=np.int64),
+        waypoint_on_top=np.asarray(on_top, dtype=bool),
+        waypoint_on_wall=np.asarray(on_wall, dtype=bool),
+        practice_starts=starts,
         spawn_pos=(0.0, 0.0, 0.0),
         add_ground_plane=True,
         # pit_depth below the course's lowest point, not its start: stairs down, gap drops and
@@ -1437,5 +1923,6 @@ def make_parkour(
         difficulty=difficulty,
         modules=module_names,
         module_kinds=kinds,
+        module_levels=levels,
         course_length=cursor.x + 2.5,
     )

@@ -29,6 +29,16 @@ does; inside it there is no loss at all.
 
 Observations reach the policy normalised by ``VecNormalize``, whose statistics need not be
 symmetric, so they are mirrored in raw units: un-normalise, mirror, normalise again.
+
+``teacher`` (a :class:`~g1_parkour.distill.Teacher`) distils a specialist in: each rollout step is
+labelled with the teacher's action means, where it labels (its skills' modules, by the
+environment's ``info["teacher_skill"]``), and ``distill_coef`` times the mean squared distance of
+the policy's means from them, over the labelled steps of a minibatch, joins the loss, as the
+mirror loss does. PPO's own loss stays on every step, so the policy keeps learning from the
+reward where the teacher is silent and may pass it where it is not (kickstarting). A
+``retain_teacher`` labels the steps the teacher leaves, at ``retain_coef``. A recorded move teaches
+the same way (``motion_coef``): after a start along it, the environment gives the move's own action
+for each step (``info["motion_action"]``) as the label, in place of a teacher's.
 """
 
 from __future__ import annotations
@@ -54,28 +64,48 @@ class NoiseScaledSamples(NamedTuple):
     advantages: th.Tensor
     returns: th.Tensor
     noise_scales: th.Tensor
+    teacher_actions: th.Tensor
+    teacher_weights: th.Tensor
+    retain_actions: th.Tensor
+    retain_weights: th.Tensor
 
 
 class NoiseScaledRolloutBuffer(RolloutBuffer):
-    """A rollout buffer that also keeps the action-noise scale each step was sampled with."""
+    """A rollout buffer that also keeps the action-noise scale each step was sampled with and,
+    for distillation (``SymmetricPPO.teacher``), the teacher's action means at each step with the
+    weight of its label there (0 off its modules), and the retention teacher's means."""
+
+    EXTRAS = ("noise_scales", "teacher_actions", "teacher_weights", "retain_actions", "retain_weights")
 
     def reset(self) -> None:
         self.noise_scales = np.ones((self.buffer_size, self.n_envs), dtype=np.float32)
+        self.teacher_actions = np.zeros((self.buffer_size, self.n_envs, self.action_dim), dtype=np.float32)
+        self.teacher_weights = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
+        self.retain_actions = np.zeros((self.buffer_size, self.n_envs, self.action_dim), dtype=np.float32)
+        self.retain_weights = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
         super().reset()
 
-    def add(self, *args, noise_scale: np.ndarray | None = None, **kwargs) -> None:
-        if noise_scale is not None:
-            self.noise_scales[self.pos] = noise_scale
+    def add(self, *args, noise_scale: np.ndarray | None = None, teacher_action: np.ndarray | None = None,
+            teacher_weight: np.ndarray | None = None, retain_action: np.ndarray | None = None,
+            retain_weight: np.ndarray | None = None, **kwargs) -> None:
+        for name, value in zip(self.EXTRAS, (noise_scale, teacher_action, teacher_weight, retain_action, retain_weight)):
+            if value is not None:
+                getattr(self, name)[self.pos] = value
         super().add(*args, **kwargs)
 
     def get(self, batch_size: int | None = None):
         if not self.generator_ready:
-            self.noise_scales = self.swap_and_flatten(self.noise_scales)
+            for name in self.EXTRAS:
+                setattr(self, name, self.swap_and_flatten(getattr(self, name)))
         yield from super().get(batch_size)
 
     def _get_samples(self, batch_inds: np.ndarray, env=None) -> NoiseScaledSamples:
         samples = super()._get_samples(batch_inds, env)
-        return NoiseScaledSamples(*samples, self.to_torch(self.noise_scales[batch_inds].flatten()))
+        return NoiseScaledSamples(*samples, self.to_torch(self.noise_scales[batch_inds].flatten()),
+                                  self.to_torch(self.teacher_actions[batch_inds]),
+                                  self.to_torch(self.teacher_weights[batch_inds].flatten()),
+                                  self.to_torch(self.retain_actions[batch_inds]),
+                                  self.to_torch(self.retain_weights[batch_inds].flatten()))
 
 
 class SymmetricPPO(PPO):
@@ -83,13 +113,30 @@ class SymmetricPPO(PPO):
 
     def __init__(self, *args, symmetry: str = "none", symmetry_coef: float = 1.0,
                  mirror: tuple[Mirror, Mirror] | None = None, max_std: float | None = None,
-                 bounds_coef: float = 0.0, **kwargs):
+                 bounds_coef: float = 0.0, teacher=None, distill_coef: float = 0.0,
+                 retain_teacher=None, retain_coef: float = 0.0, motion_coef: float = 0.0, **kwargs):
         if max_std is not None and not max_std > 0:
             raise ValueError("max_std must be positive")
         if not bounds_coef >= 0:
             raise ValueError("bounds_coef must be non-negative")
+        if not distill_coef >= 0 or not retain_coef >= 0 or not motion_coef >= 0:
+            raise ValueError("distill_coef, retain_coef and motion_coef must be non-negative")
         self.bounds_coef = bounds_coef
         """Weight of the action-bounds loss; 0 leaves it out."""
+        self.teacher = teacher
+        """A ``distill.Teacher`` whose action means the policy's are pulled toward on the steps it
+        labels (its skills' modules); None for plain training. Not saved: given on every run."""
+        self.distill_coef = distill_coef
+        """Weight of the distillation loss (an MSE on action means, as the mirror loss)."""
+        self.retain_teacher = retain_teacher
+        """A second teacher for the steps the first leaves: the policy's own starting checkpoint,
+        so what it could do is held while it learns (Progress & Compress). Not saved either."""
+        self.retain_coef = retain_coef
+        self.motion_coef = motion_coef
+        """Weight of a recorded move's labels (``info["motion_action"]``) in the distillation loss,
+        each labelled step's as a teacher's ``weight``; 0 leaves them out. The wall run's last
+        stride (2026-11-25): wall_run_0.0.16, paid for tracking the push's joints, still never made
+        it, and given its actions to the lift-off finished the run 4-8/8."""
         self.symmetry = symmetry
         self.symmetry_coef = symmetry_coef
         self.mirror = mirror
@@ -107,12 +154,74 @@ class SymmetricPPO(PPO):
         # Cap a resumed policy's std before the first rollout, not after the first update.
         result = super()._setup_learn(*args, **kwargs)
         self.cap_action_std()
-        self._noise_scales = np.ones(self.env.num_envs, dtype=np.float32)
+        infos = self._next_infos(self.env, np.ones(self.env.num_envs, dtype=bool), [{}] * self.env.num_envs)
+        self._noise_scales = np.array([float(info.get("action_noise_scale", 1.0)) for info in infos], dtype=np.float32)
+        self._module_skills = [info.get("teacher_skill", "") for info in infos]  # distill
+        self._motion_actions = [info.get("motion_action") for info in infos]
         return result
 
     def _excluded_save_params(self) -> list[str]:
-        # Checkpoints stay loadable by plain PPO.load; the maps come from the environment.
-        return super()._excluded_save_params() + ["mirror", "rollout_buffer_class", "_noise_scales"]
+        # Checkpoints stay loadable by plain PPO.load; the maps and teachers come with each run.
+        return super()._excluded_save_params() + [
+            "mirror", "rollout_buffer_class", "_noise_scales", "teacher", "retain_teacher", "_module_skills",
+            "_motion_actions"]
+
+    @staticmethod
+    def _next_infos(env, dones, infos) -> list[dict]:
+        """Each environment's info for the state its next action is chosen in: the step's, or at
+        an episode's end the new episode's reset info (the innermost VecEnv's ``reset_infos``;
+        the wrappers each keep a stale copy), so a start on a module reads as on it."""
+        inner = env
+        while hasattr(inner, "venv"):
+            inner = inner.venv
+        resets = getattr(inner, "reset_infos", None) or [{}] * len(dones)
+        return [reset if done else info for done, info, reset in zip(dones, infos, resets)]
+
+    def _label(self, env) -> dict:
+        """The teachers' labels for the states in ``_last_obs`` (their raw observations, which
+        ``VecNormalize`` keeps), for the rollout buffer: ``teacher_action`` and ``teacher_weight``
+        where the teacher labels (``_module_skills``), ``retain_action`` and ``retain_weight``
+        everywhere else but the retention teacher's ``skip`` modules; nothing without teachers, and
+        no teacher is run where it has nothing to label."""
+        teacher = self.teacher if getattr(self, "teacher", None) is not None and self.distill_coef > 0 else None
+        retain = self.retain_teacher if getattr(self, "retain_teacher", None) is not None and self.retain_coef > 0 else None
+        motions = getattr(self, "_motion_actions", None) if getattr(self, "motion_coef", 0.0) > 0 else None
+        taught = [] if motions is None else [i for i, action in enumerate(motions) if action is not None]
+        if teacher is None and retain is None and not taught:
+            return {}
+        raw = env.get_original_obs() if hasattr(env, "get_original_obs") else self._last_obs
+        weights = teacher.weights(self._module_skills) if teacher is not None else np.zeros(len(raw), dtype=np.float32)
+        weights = weights.copy()
+        weights[taught] = 0.0  # a recorded move's steps are its own (below), no teacher's
+        labels = {}
+        # The rows no teacher labels (not 1 - weight: a teacher's weight may exceed 1, Teacher.weight).
+        kept = (weights == 0) * retain.weights(self._module_skills) if retain is not None else np.zeros(len(raw), np.float32)
+        kept[taught] = 0.0
+        for key, model, rows in (("teacher_action", teacher, np.flatnonzero(weights)),
+                                 ("retain_action", retain, np.flatnonzero(kept))):
+            if model is None:
+                continue
+            actions = np.zeros((len(raw), self.action_space.shape[0]), dtype=np.float32)
+            if len(rows):
+                actions[rows] = model.actions(raw[rows], [self._module_skills[i] for i in rows])
+            labels[key] = actions
+        if taught:  # a recorded move's labels, as a teacher's: its action, at motion_coef
+            actions = labels.setdefault("teacher_action", np.zeros((len(raw), self.action_space.shape[0]), dtype=np.float32))
+            actions[taught] = np.array([motions[i] for i in taught], dtype=np.float32)
+            weights[taught] = self.motion_coef
+        if teacher is not None or taught:
+            labels["teacher_weight"] = weights
+        if retain is not None:
+            labels["retain_weight"] = kept.astype(np.float32)
+        return labels
+
+    @staticmethod
+    def _weighted_mse(mean: th.Tensor, target: th.Tensor, weights: th.Tensor) -> th.Tensor:
+        """The mean over the labelled rows (weight > 0) of each row's weight times the mean squared
+        distance between the means. With 0/1 weights (until procedural_0.0.26) it is the plain mean
+        over the labelled rows; a heavier teacher's rows (``Teacher.weight``) now pull harder rather
+        than only shifting the balance between teachers, as dividing by the weights' sum would."""
+        return (((mean - target) ** 2).mean(dim=1) * weights).sum() / (weights > 0).sum()
 
     def _scaled_distribution(self, obs: th.Tensor, scales: th.Tensor) -> th.distributions.Normal:
         """The behaviour distribution: the policy's Gaussian with its std times each row's scale."""
@@ -145,6 +254,7 @@ class SymmetricPPO(PPO):
                 self.policy.reset_noise(env.num_envs)
 
             scales = self._noise_scales.copy()  # noise
+            labels = self._label(env)  # distill: the teachers' means at these states
             with th.no_grad():
                 obs_tensor = obs_as_tensor(self._last_obs, self.device)
                 if np.all(scales == 1.0) or self.use_sde:
@@ -196,13 +306,16 @@ class SymmetricPPO(PPO):
                 values,
                 log_probs,
                 noise_scale=scales,  # noise
+                **labels,  # distill
             )
             self._last_obs = new_obs  # type: ignore[assignment]
             self._last_episode_starts = dones
-            # noise: the scale for each env's next state; a new episode starts at 1 (its start pad).
-            self._noise_scales = np.array([
-                1.0 if done else float(info.get("action_noise_scale", 1.0)) for done, info in zip(dones, infos)
-            ], dtype=np.float32)
+            # noise, distill: the scale and the module for each env's next state (a new episode's
+            # from its reset info: until 2026-11-10 it started at scale 1, as on the start pad).
+            next_infos = self._next_infos(env, dones, infos)
+            self._noise_scales = np.array([float(info.get("action_noise_scale", 1.0)) for info in next_infos], dtype=np.float32)
+            self._module_skills = [info.get("teacher_skill", "") for info in next_infos]
+            self._motion_actions = [info.get("motion_action") for info in next_infos]
 
         with th.no_grad():
             values = self.policy.predict_values(obs_as_tensor(new_obs, self.device))  # type: ignore[arg-type]
@@ -279,7 +392,13 @@ class SymmetricPPO(PPO):
         scaled = not np.all(noise_scales == 1.0)  # noise
         self.logger.record("train/noise_scaled_share", float(np.mean(noise_scales != 1.0)))  # noise
         bounds_coef = getattr(self, "bounds_coef", 0.0)  # bounds (absent from older checkpoints)
-        if self.symmetry == "none" and not scaled and not bounds_coef:
+        # distill: teachers given this run, and a buffer that carried their labels
+        teaching = getattr(self, "teacher", None) is not None and self.distill_coef > 0
+        motion_coef = getattr(self, "motion_coef", 0.0)  # absent from older checkpoints
+        teaching = teaching or motion_coef > 0
+        retaining = getattr(self, "retain_teacher", None) is not None and self.retain_coef > 0
+        distilling = (teaching or retaining) and hasattr(self.rollout_buffer, "teacher_weights")
+        if self.symmetry == "none" and not scaled and not bounds_coef and not distilling:
             super().train()
             self.cap_action_std()
             return
@@ -306,6 +425,7 @@ class SymmetricPPO(PPO):
         clip_fractions = []
         symmetry_losses, mirrored_clip_fractions = [], []  # symmetry
         bounds_losses, beyond_shares = [], []  # bounds
+        distill_losses, retain_losses = [], []  # distill
 
         continue_training = True
         for epoch in range(self.n_epochs):
@@ -375,8 +495,21 @@ class SymmetricPPO(PPO):
                 loss = policy_loss + self.ent_coef * entropy_loss + self.vf_coef * value_loss
                 if use_loss:
                     loss = loss + self.symmetry_coef * symmetry_loss  # symmetry
-                if bounds_coef:  # bounds: means outside the action clip
+                if bounds_coef or distilling:
                     mean = self.policy.get_distribution(rollout_data.observations).mode()
+                if distilling:  # distill: the means toward the teachers' labels, each step by its weight
+                    weights = rollout_data.teacher_weights
+                    if teaching and bool(weights.any()):
+                        distill_loss = self._weighted_mse(mean, rollout_data.teacher_actions, weights)
+                        # A recorded move's rows carry motion_coef themselves (no teacher: 1).
+                        loss = loss + (self.distill_coef if getattr(self, "teacher", None) is not None else 1.0) * distill_loss
+                        distill_losses.append(distill_loss.item())
+                    kept = rollout_data.retain_weights
+                    if retaining and bool((kept > 0).any()):
+                        retain_loss = self._weighted_mse(mean, rollout_data.retain_actions, kept)
+                        loss = loss + self.retain_coef * retain_loss
+                        retain_losses.append(retain_loss.item())
+                if bounds_coef:  # bounds: means outside the action clip
                     low = th.as_tensor(self.action_space.low, dtype=mean.dtype, device=mean.device)
                     high = th.as_tensor(self.action_space.high, dtype=mean.dtype, device=mean.device)
                     outside = th.relu(mean - high) + th.relu(low - mean)
@@ -426,6 +559,12 @@ class SymmetricPPO(PPO):
             self.logger.record("train/mean_beyond_bounds", np.mean(beyond_shares))
         if mirrored_clip_fractions:
             self.logger.record("train/mirrored_clip_fraction", np.mean(mirrored_clip_fractions))
+        if teaching:  # distill: the share of the rollout's steps the teacher labelled, and the loss there
+            self.logger.record("train/distill_share", float(np.mean(self.rollout_buffer.teacher_weights > 0)))
+            if distill_losses:
+                self.logger.record("train/distill_loss", np.mean(distill_losses))
+        if retain_losses:
+            self.logger.record("train/retain_loss", np.mean(retain_losses))
         if hasattr(self.policy, "log_std"):
             self.logger.record("train/std", th.exp(self.policy.log_std).mean().item())
 

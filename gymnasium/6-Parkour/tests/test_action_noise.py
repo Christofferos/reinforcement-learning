@@ -20,9 +20,13 @@ from g1_parkour.symmetric_ppo import NoiseScaledRolloutBuffer, SymmetricPPO  # n
 def test_the_environment_reports_the_noise_scale_of_the_module_ahead():
     cfg = tasks.parkour_cfg()
     assert cfg.terrain.skill_action_noise == {
-        **dict.fromkeys(("hurdle", "climb", "stairs_up", "crumbling_bridge"), 0.6),
-        "stepping_stones": 0.8, "run": 1.2, "lateral_shift": 1.2,
+        **dict.fromkeys(("hurdle", "climb", "stairs_up", "crumbling_bridge", "cat_leap",
+                         "water_tank", "spinning_barrel", "rubble", "air_vent"), 0.6),
+        "ledge": 0.5, "stepping_stones": 0.8, "run": 1.2, "lateral_shift": 1.2,
     }
+    # The specialists keep the noise their teachers trained at.
+    assert tasks.climb_cfg().terrain.skill_action_noise["ledge"] == 0.6
+    assert tasks.cat_leap_cfg().terrain.skill_action_noise["cat_leap"] == 1.0
     cfg.terrain.params = {"num_modules": 4, "skills": ("run", "stepping_stones")}
     cfg.terrain.curriculum = False
     env = ParkourEnv(cfg)

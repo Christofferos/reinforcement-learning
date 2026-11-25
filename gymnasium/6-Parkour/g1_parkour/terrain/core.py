@@ -266,6 +266,19 @@ class TerrainSpec:
     """Index into ``modules`` of the module each waypoint belongs to (0 the start pad, -1 the
     finish), so the per-skill curriculum can credit a pass or a failure; empty for courses
     without modules."""
+    waypoint_on_top: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    """Waypoints reached only standing on their surface, as the finish is: within the waypoint
+    radius and with the torso upright and at least its healthy height above the waypoint. A
+    ledge's top, which the planar radius alone counted reached from the foot of the wall. Empty
+    for none."""
+    waypoint_on_wall: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    """Waypoints reached only with a foot on a wall's face over the platforms (the wall run's on
+    the wall, 2026-11-19): a foot touching a face at least ``ParkourEnv.WALL_FOOT_OVER`` over the
+    take-off platform, the root ``ParkourEnv.WALL_ROOT_OVER`` over it. Empty for none."""
+    practice_starts: list[tuple[int, tuple[float, float, float]]] = field(default_factory=list)
+    """Where training may start an episode instead of the start pad (``EventCfg.module_start_share``):
+    (index of the first target waypoint, terrain-surface spawn point), such as a ledge's foot. The
+    course past it follows as usual; the modules before it are skipped, not failed."""
     spawn_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Terrain-surface spawn point; the robot's spawn height is added on top."""
     add_ground_plane: bool = True
@@ -277,6 +290,8 @@ class TerrainSpec:
     module_kinds: list[str] = field(default_factory=list)
     """Per module: ``"level"`` (at its skill's level), ``"review"`` (easier) or ``"preview"``
     (harder), ``"pad"`` for the start pad; empty for courses without modules."""
+    module_levels: list[float] = field(default_factory=list)
+    """Per module, the level it was built at (0 for the start pad), beside ``module_kinds``."""
     course_length: float = 10.0
 
     def extend(self, other: "TerrainSpec") -> None:
@@ -287,3 +302,4 @@ class TerrainSpec:
         self.actors.extend(other.actors)
         self.modules.extend(other.modules)
         self.module_kinds.extend(other.module_kinds)
+        self.module_levels.extend(other.module_levels)

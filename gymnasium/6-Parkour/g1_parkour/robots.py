@@ -38,6 +38,24 @@ class RobotSpec:
     foot_bodies: tuple[str, ...]
     shin_bodies: tuple[str, ...] = ()
     """Lower-leg bodies whose contacts with a terrain face count as a stumble, like the feet's."""
+    arm_bodies: tuple[str, ...] = ()
+    """Forearm/hand bodies: a ledge's lift helps only while one of them is on the ledge's top."""
+    grip_geoms: tuple[str, ...] = ()
+    """Hand geoms a ledge's grip (``ParkourEnvCfg.ledge_grip``) pins to its top, each by the
+    inactive equality ``connect`` named ``grip_<geom>`` on its body in the robot's XML."""
+    lower_body: str | None = None
+    """Body whose subtree is the legs and hips (its centre of mass is the lower body's, which a
+    ledge's height ratchet follows); None uses the root's, the whole body."""
+    head_geoms: tuple[str, ...] = ()
+    """Geoms that charge ``head_contact`` when they touch terrain."""
+    climb_points: tuple[str, ...] = ()
+    """Bodies (their origins) or geoms (their centres) a climb's pose score (``stage_pose``)
+    compares with the stage poses': hands, pelvis, knees, feet and chest. Left and right are told apart
+    by a ``left``/``right`` in the name, for the mirrored poses."""
+    push_actuators: tuple[tuple[str, ...], ...] = ()
+    """Per foot, in ``foot_bodies``' order, the actuators whose work pushes that leg off a wall
+    (``RewardCfg.ledge_push_power``): the hip's pitch and the knee, each extending with a positive
+    velocity."""
     action_scale: float = 0.4
     includes: tuple[str, ...] = field(default_factory=tuple)
     """Extra MJCF files to ``<include>`` (used by the Menagerie-based G1 spec)."""
@@ -52,6 +70,14 @@ class RobotSpec:
     """Multiplier on the torque limit of every actuator whose name ends with a key, applied
     after the position-control gains are set from the unscaled limit: the joints are exactly as
     stiff as before and push the same until they reach the old limit, and can push harder past it."""
+    pd_stiffness_scale: dict[str, float] = field(default_factory=dict)
+    """Multiplier on the position-control kp (and so kd) of every actuator whose name ends with a
+    key: a stiffer joint reaches its torque ceiling with a smaller gap between target and angle."""
+    target_beyond_limit: dict[str, float] = field(default_factory=dict)
+    """Radians a position target may pass the joint's range for every actuator whose name ends
+    with a key. Clipped to the range, a target can only push into a joint stop with the gap left
+    before it, which reaches zero at the stop; past it, a joint keeps pushing into its stop (a
+    locked elbow) with up to kp x this. The joint limit still stops the motion."""
 
 
 # --------------------------------------------------------------------------------------
@@ -166,6 +192,12 @@ _HUMANOID_EXTRA = """
     <motor gear="25" joint="left_shoulder2" name="left_shoulder2"/>
     <motor gear="25" joint="left_elbow" name="left_elbow"/>
   </actuator>
+  <equality>
+    <!-- A ledge's grip (LedgeActor): each hand's ball-joint pin to the world, off until a hand
+         lands on the top, which moves it there and turns it on. -->
+    <connect name="grip_right_hand" body1="right_lower_arm" anchor=".18 .18 .18" active="false"/>
+    <connect name="grip_left_hand" body1="left_lower_arm" anchor=".18 -.18 .18" active="false"/>
+  </equality>
 """
 
 _HUMANOID_DEFAULT = """
@@ -187,6 +219,15 @@ HUMANOID = RobotSpec(
     healthy_height_range=(0.95, 2.2),
     foot_bodies=("left_foot", "right_foot"),
     shin_bodies=("left_shin", "right_shin"),
+    arm_bodies=("left_lower_arm", "right_lower_arm"),
+    grip_geoms=("right_hand", "left_hand"),
+    lower_body="pelvis",
+    head_geoms=("head",),
+    # The feet since 2026-11-06: with the knees alone a stiff-legged stand at the wall, the hands on
+    # the top, was 0.25 m from jump's pose and the knee drive 0.42 m, and takeoff's last recorded
+    # state, its foot hanging 0.34 m under the top, 0.19 m from leg_up's, the foot on it.
+    climb_points=("torso", "pelvis", "right_shin", "left_shin", "right_hand", "left_hand", "right_foot", "left_foot"),
+    push_actuators=(("left_hip_y", "left_knee"), ("right_hip_y", "right_knee")),
     # Stronger legs, raised a step per training run towards 2x: as modelled the best standing
     # jump rose 7 cm (an untrained adult's is 30-40 cm), procedural_0.0.4 ran at its hip and knee
     # limits on a quarter of all steps even on flat ground, and climbs stopped at about 0.33 m.
@@ -199,10 +240,21 @@ HUMANOID = RobotSpec(
     # 46% at 1.5x, 27% at 2x and 29% at 3x: stronger arms make the same swings overshoot.
     # 2x from procedural_0.0.12: 0.0.11, played at its levels and pace 5, finished 14/24 courses
     # at 1.5x arms and 16/24 at 2x (with the 1.3 / 1.4 leg range).
+    # Arms that lift the body (from 2026-10-26, for climbing onto ledges): 6x torque, 3x stiffness
+    # and targets up to 0.5 rad past the joint stops, with Procedural's arm action scale 2.1 to
+    # reach them. Holding half the 42 kg body on each hand, upright, with hands 0.05-0.3 m ahead
+    # of the shoulders: the press from hands at shoulder height to 0.5 m below needs up to ~45 Nm
+    # mid-press and ~36 Nm on the elbow as it nears straight, where a target clipped to the range
+    # gave next to nothing (the gap to the stop is the only push left); the pull from 0.25 m above
+    # the shoulders up to them ~50 Nm on shoulder2. At these settings every height of both holds
+    # with 25% to spare (at 2x, 1x stiffness and clipped targets the press needed 3x what was
+    # there). A press with the torso leaned 30 deg forward still needs ~8x.
     torque_ceiling_scale={
         "hip_x": 2.0, "hip_z": 2.0, "hip_y": 2.0, "knee": 2.0,
-        "shoulder1": 2.0, "shoulder2": 2.0, "elbow": 2.0,
+        "shoulder1": 6.0, "shoulder2": 6.0, "elbow": 6.0,
     },
+    pd_stiffness_scale={"shoulder1": 3.0, "shoulder2": 3.0, "elbow": 3.0},
+    target_beyond_limit={"shoulder1": 0.5, "shoulder2": 0.5, "elbow": 0.5},
     # Flexed hips/knees chosen so the whole-body CoM sits over the feet (the model has no
     # ankles, so balance must come from the hips); also keeps qpos inside the knee range.
     default_joint_pos={

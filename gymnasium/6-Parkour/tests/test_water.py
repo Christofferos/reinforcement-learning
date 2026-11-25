@@ -42,7 +42,7 @@ def wade(env: ParkourEnv, into: float = 1.2) -> None:
 
 def test_water_tank_is_in_the_training_mix():
     assert "water_tank" in MODULES and "water_tank" in DEFAULT_SKILLS  # in the mix since 2026-10-17
-    assert tasks.parkour_cfg().terrain.params["skill_weights"]["water_tank"] == 0.5
+    assert tasks.parkour_cfg().terrain.params["skill_weights"]["water_tank"] == 1.0  # 0.5 until procedural_0.0.25
     tanks = 0
     for seed in range(20):
         course = make_parkour(np.random.default_rng(seed), difficulty=1.0, num_modules=8)

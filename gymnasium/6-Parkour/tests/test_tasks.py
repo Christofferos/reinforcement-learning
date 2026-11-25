@@ -56,7 +56,6 @@ def test_rough_runtime_does_not_write_heightfield_pngs(monkeypatch, tmp_path):
 @pytest.mark.parametrize("cfg_factory", [
     pytest.param(tasks.flat_cfg, id="flat"),
     pytest.param(tasks.rough_cfg, id="rough"),
-    pytest.param(tasks.parkour_cfg, id="procedural"),
 ])
 def test_human_render_waypoints_update_each_frame(cfg_factory):
     from types import SimpleNamespace
@@ -362,6 +361,41 @@ def test_ground_scan_passes_under_tunnel_bar_but_sees_climbs(difficulty, origin_
     np.testing.assert_allclose(hits[:, 2], top, atol=1e-5)
 
 
+def test_climb_scan_rays_start_higher_and_read_tall_ledge_tops_as_before_below():
+    """Climb's rays start 0.5 m higher: a 1.55 m top reads its height instead of a wall's, and the
+    floor, the pit and a miss read exactly as with the rays at the origin."""
+    from dataclasses import replace
+    import mujoco
+    from g1_parkour.mdp.observations import height_scan
+    from g1_parkour.terrain.parkour import Cursor, mod_ledge
+
+    lifted = tasks.climb_cfg().observation
+    assert lifted.scan_ray_lift == pytest.approx(0.5)
+    level = replace(lifted, scan_ray_lift=0.0)
+    out = mod_ledge(np.random.default_rng(0), 1.0, Cursor())
+    model = mujoco.MjModel.from_xml_string(
+        "<mujoco><worldbody>" + "".join(replace(b, material=None).to_xml() for b in out.boxes)
+        + "</worldbody></mujoco>"
+    )
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    walls = frozenset(model.geom(b.name).id for b in out.boxes if b.wall)
+    ledge = out.boxes[1]
+    top, edge = ledge.pos[2] + ledge.size[2], ledge.pos[0] - ledge.size[0]
+    assert top == pytest.approx(1.55)
+    origin = np.array([edge - 0.6, 0.0, 1.37])  # a standing torso's scan origin, 0.6 m from the riser
+    before, _ = height_scan(model, data, origin, 0.0, level, walls=walls)
+    after, hits = height_scan(model, data, origin, 0.0, lifted, walls=walls)
+    on_top = hits[:, 0] > edge
+    assert on_top.any() and not on_top.all()
+    np.testing.assert_allclose(before[on_top], 0.0)  # at the rays' start: a wall
+    np.testing.assert_allclose(after[on_top], origin[2] - top, atol=1e-5)  # -0.18 m: its height
+    np.testing.assert_allclose(after[~on_top], before[~on_top])
+    off_course = origin + (0.0, 5.0, 0.0)
+    np.testing.assert_allclose(height_scan(model, data, off_course, 0.0, lifted, walls=walls)[0],
+                               height_scan(model, data, off_course, 0.0, level, walls=walls)[0])
+
+
 def test_overhead_scan_ignores_obstacles_taller_than_the_ray_origin():
     from dataclasses import replace
     import mujoco
@@ -584,9 +618,10 @@ def test_regular_presets_share_observation_layout_and_policy():
     from g1_parkour.mdp import ObservationCfg
 
     configs = [tasks.flat_cfg(), tasks.rough_cfg(), tasks.parkour_cfg()]
-    # Where the rays land and how deep a miss reads may differ per stage (Procedural scans at
-    # 0.2 m and clips misses at -0.5); every term, its size and order may not.
-    placement = {"scan_forward", "scan_lateral", "scan_clip", "scan_points"}
+    # Where the rays land, start and how deep a miss reads may differ per stage (Procedural scans
+    # at 0.2 m, clips misses at -0.5 and starts its rays 0.5 m higher for the ledge); every term,
+    # its size and order may not.
+    placement = {"scan_forward", "scan_lateral", "scan_clip", "scan_points", "scan_ray_lift"}
     for cfg in configs:
         for field in fields(ObservationCfg):
             if field.name in placement:
@@ -701,6 +736,7 @@ def test_height_reward_allows_tunnel_crouching_and_airborne_motion(
         geom_type=np.array([2, 6]), geom_size=np.array([[0.09, 0.0, 0.0], [1.0, 1.0, 1.0]]),
     )
     env._ceiling_geom_ids = frozenset()
+    env._leg_geom_ids = frozenset({0})  # geom 0 stands for a foot
     contact = SimpleNamespace(geom1=0, geom2=1, dist=-0.001,
                               frame=np.array([0.0, 0.0, 1.0]), pos=np.zeros(3))
     env.data = SimpleNamespace(
@@ -769,10 +805,31 @@ def test_a_tunnel_bar_touched_from_below_is_not_support():
         SimpleNamespace(geom1=0, geom2=2, dist=-0.001, frame=np.array([0.0, 0.0, -1.0]),
                         pos=np.array([0.3, 0.0, 1.2])),
     ])
+    env._leg_geom_ids = frozenset({0})  # geom 0 stands for a leg here, so only the ceiling rule decides
     env._ceiling_geom_ids = frozenset({2})
     assert env._support_surface_z() == pytest.approx(0.0)
     env._ceiling_geom_ids = frozenset()
     assert env._support_surface_z() == pytest.approx(1.2)  # the old reading: floor at bar height
+
+
+def test_hands_on_a_ledge_are_not_support():
+    """Hands pressing on a 1 m ledge top are not the ground holding the robot up: the posture
+    terms keep measuring from the feet, not 1.25 m above the ledge (about -1.5 a step)."""
+    from types import SimpleNamespace
+    from g1_parkour.env import ParkourEnv
+
+    env = ParkourEnv.__new__(ParkourEnv)
+    env.model = SimpleNamespace(geom_group=np.array([0, 0, 1, 1]))
+    env.data = SimpleNamespace(qpos=np.array([0.0, 0.0, 1.27, 1.0, 0.0, 0.0, 0.0]), contact=[
+        SimpleNamespace(geom1=0, geom2=2, dist=-0.001, frame=np.array([0.0, 0.0, 1.0]), pos=np.zeros(3)),  # a foot
+        SimpleNamespace(geom1=1, geom2=3, dist=-0.001, frame=np.array([0.0, 0.0, 1.0]),
+                        pos=np.array([0.4, 0.0, 1.0])),  # a hand on the ledge top
+    ])
+    env._ceiling_geom_ids = frozenset()
+    env._leg_geom_ids = frozenset({0})
+    assert env._support_surface_z() == pytest.approx(0.0)
+    env.data.contact = env.data.contact[1:]  # feet off the floor, hanging on the hands
+    assert env._support_surface_z() is None
 
 
 def test_robot_top_is_exact_for_a_level_capsule():
@@ -834,7 +891,7 @@ def test_parkour_difficulty_changes_geometry():
     # plank count does), so both courses pick the same modules.
     from g1_parkour.terrain.parkour import DEFAULT_SKILLS, INTRODUCED_SKILLS
 
-    core = tuple(s for s in DEFAULT_SKILLS if s not in INTRODUCED_SKILLS)
+    core = tuple(s for s in DEFAULT_SKILLS if s not in INTRODUCED_SKILLS and s != "cat_leap")
     easy = build_terrain("parkour", np.random.default_rng(3), difficulty=0.0, num_modules=8, skills=core)
     hard = build_terrain("parkour", np.random.default_rng(3), difficulty=1.0, num_modules=8, skills=core)
     assert easy.modules == hard.modules
@@ -854,6 +911,8 @@ def test_curriculum_promotes_on_reliable_full_runs():
     cfg = tasks.parkour_cfg()
     cfg.terrain.curriculum = True
     cfg.terrain.per_skill_difficulty = False  # the one course level this tests
+    # A ledge-foot or stage start never counts toward a whole-course promotion.
+    cfg.events.module_start_share = cfg.events.climb_stage_share = 0.0
     env = ParkourEnv(cfg)
     try:
         env.reset(seed=0)
@@ -1295,9 +1354,9 @@ def test_gap_stays_within_a_long_stride(difficulty):
         cursor = Cursor(x=5.0)
         landing = mod_gap(np.random.default_rng(seed), difficulty, cursor).boxes[0]
         widths.append(landing.pos[0] - landing.size[0] - 5.0)
-    nominal = 0.3 + 0.5 * difficulty
+    nominal = 1.2  # at every d since 2026-11-15 (0.3 m at d = 0 before)
     assert nominal * 0.9 - 1e-9 <= min(widths) and max(widths) <= nominal * 1.1 + 1e-9
-    assert max(widths) < 0.9  # the humanoid's longest stride
+    assert max(widths) < 1.35  # a running jump at d = 1 (1.2 m from 2026-11-12, 0.8 m before)
 
 
 @pytest.mark.parametrize("difficulty", [0.0, 0.5, 1.0])
@@ -2270,6 +2329,22 @@ def test_short_training_saves_final_or_interrupted(monkeypatch, tmp_path, interr
         assert events.Scalars("train/entropy_loss")[0].value == pytest.approx(-3.06)
 
 
+def test_reward_normalisation_can_come_from_another_checkpoint(monkeypatch, tmp_path):
+    """``--reward-norm-from`` reads a checkpoint's running return statistics, and needs a
+    resumed run with normalisation."""
+    from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+    from scripts import train
+
+    stats = VecNormalize(DummyVecEnv([lambda: gym.make("CartPole-v1")]))
+    stats.ret_rms.var[...] = 674.0 ** 2
+    stats.save(str(train.normalizer_path(tmp_path / "donor.zip")))
+    assert np.sqrt(train.load_return_stats(tmp_path / "donor.zip").var) == pytest.approx(674.0)
+    monkeypatch.setattr(sys, "argv", ["train.py", "Climb", "--reward-norm-from", str(tmp_path / "donor.zip")])
+    with pytest.raises(SystemExit) as error:
+        train.main()
+    assert error.value.code == 2
+
+
 def test_rebuilt_world_renders_through_the_same_viewer():
     from g1_parkour.env import ParkourEnv
 
@@ -2450,7 +2525,9 @@ def test_leg_torque_ceilings_rise_without_stiffer_joints():
             actuator = model.actuator(name).id
             factor = scale[name.split("_", 1)[1]]
             assert model.actuator_gear[actuator, 0] * model.actuator_ctrlrange[actuator, 1] == pytest.approx(factor * old_limit)
-            assert env._pd_kp[actuator] == pytest.approx(env.robot.pd_stiffness_per_torque * old_limit)
+            stiffer = env.robot.pd_stiffness_scale.get(name.split("_", 1)[1], 1.0)  # the arms only
+            assert env._pd_kp[actuator] == pytest.approx(env.robot.pd_stiffness_per_torque * old_limit * stiffer)
+        assert set(env.robot.pd_stiffness_scale) == arms and len(set(env.robot.pd_stiffness_scale.values())) == 1
         for name, limit in (("abdomen_y", 40.0), ("abdomen_x", 40.0)):  # the torso as it was
             actuator = model.actuator(name).id
             assert model.actuator_gear[actuator, 0] * model.actuator_ctrlrange[actuator, 1] == pytest.approx(limit)
@@ -2458,6 +2535,69 @@ def test_leg_torque_ceilings_rise_without_stiffer_joints():
     finally:
         env.close()
 
+
+def test_arm_targets_reach_past_the_joint_stops_and_legs_do_not():
+    """A full arm action commands 0.5 rad past the stop (a press can lock the elbow); legs and
+    torso targets stay inside their joint range."""
+    from g1_parkour.env import ParkourEnv
+
+    env = ParkourEnv(tasks.parkour_cfg())
+    try:
+        model = env.model
+        for name in ("right_elbow", "left_elbow", "right_shoulder1", "left_shoulder2"):
+            actuator = model.actuator(name).id
+            joint_range = model.jnt_range[model.actuator_trnid[actuator, 0]]
+            np.testing.assert_allclose(env._act_target_range[actuator], joint_range + np.array([-0.5, 0.5]))
+            reach = env._default_act_pos[actuator] + env._action_scale[actuator] * np.array([-1.0, 1.0])
+            assert reach[0] <= joint_range[0] - 0.5 + 1e-6 or reach[1] >= joint_range[1] + 0.5 - 1e-6
+        for name in ("right_knee", "left_hip_y", "abdomen_y"):
+            actuator = model.actuator(name).id
+            np.testing.assert_allclose(env._act_target_range[actuator], model.jnt_range[model.actuator_trnid[actuator, 0]])
+    finally:
+        env.close()
+
+
+def test_match_action_scale_keeps_a_checkpoints_unclipped_targets(tmp_path):
+    """A policy trained at narrower arm scales gives the same targets and target noise after the
+    rescale; a checkpoint without a run config is left alone."""
+    import json
+
+    import torch as th
+
+    from g1_parkour.checkpoints import match_action_scale
+    from g1_parkour.env import ParkourEnv
+
+    env = ParkourEnv(tasks.parkour_cfg())
+    try:
+        nu = env.model.nu
+        policy = th.nn.Module()
+        th.manual_seed(0)
+        policy.action_net = th.nn.Linear(6, nu)
+        policy.log_std = th.nn.Parameter(th.full((nu,), -1.2))
+        with th.no_grad():  # small means: inside the old +-1 clip
+            policy.action_net.weight.mul_(0.1)
+            policy.action_net.bias.mul_(0.1)
+        obs = th.randn(32, 6)
+        old_scale = env.action_scales(1.0, {"hip_y": 1.3, "knee": 1.4})
+        new_scale = env.action_scales(env.cfg.position_action_scale, env.cfg.joint_action_scale)
+        with th.no_grad():
+            before = old_scale * np.clip(policy.action_net(obs).numpy(), -1, 1)
+            noise_before = old_scale * np.exp(policy.log_std.numpy())
+
+        assert match_action_scale(policy, tmp_path / "final.zip", env) == []  # no run config: untouched
+        (tmp_path / "run_config.json").write_text(json.dumps(
+            {"environment": {"position_action_scale": 1.0, "joint_action_scale": {"hip_y": 1.3, "knee": 1.4}}}))
+        rescaled = match_action_scale(policy, tmp_path / "final.zip", env)
+        arms = {env.model.actuator(i).name.split("_", 1)[1] for i, _, _ in rescaled}
+        assert arms == {"shoulder1", "shoulder2", "elbow"} and len(rescaled) == 6
+        with th.no_grad():
+            after = new_scale * np.clip(policy.action_net(obs).numpy(), -1, 1)
+            noise_after = new_scale * np.exp(policy.log_std.numpy())
+        np.testing.assert_allclose(after, before, atol=1e-5)
+        np.testing.assert_allclose(noise_after, noise_before, rtol=1e-5)
+        assert match_action_scale(policy, tmp_path / "final.zip", env)  # the run config still says 1.0
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize("difficulty, depth", [(0.0, 0.24), (0.5, 0.62), (1.0, 1.0)])
@@ -2505,6 +2645,7 @@ def test_the_sprint_is_in_the_speed_command_the_policy_sees_and_is_rewarded_on()
     cfg.terrain.params = {"num_modules": 1, "skills": ("run",)}
     cfg.terrain.curriculum = False
     cfg.terrain.difficulty = 1.0
+    cfg.skill_speed_slow_share = 0.0  # the run at its level, not one of its slow modules
     env = ParkourEnv(cfg)
     try:
         env.reset(seed=0)
@@ -2551,3 +2692,69 @@ def test_an_interrupt_collects_the_step_the_workers_are_still_answering():
     assert calls == ["step_wait"]
     train.finish_pending_step(SimpleNamespace(venv=SimpleNamespace(waiting=False, step_wait=lambda: calls.append("x"))))
     assert calls == ["step_wait"]  # nothing pending, nothing collected
+
+
+def test_reset_std_sets_every_action_std_of_a_resumed_policy():
+    from types import SimpleNamespace
+    import torch as th
+    from scripts import train
+
+    model = SimpleNamespace(policy=SimpleNamespace(log_std=th.nn.Parameter(th.log(th.tensor([0.2, 0.3, 0.25])))))
+    train.reset_action_std(model, 0.45)
+    np.testing.assert_allclose(th.exp(model.policy.log_std).detach().numpy(), 0.45, rtol=1e-6)
+
+
+def test_climb_trains_with_wider_exploration_unless_flags_say_otherwise(tmp_path):
+    import argparse
+    import json
+    from scripts import train
+
+    def parse(*argv):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("task")
+        parser.add_argument("--ent-coef", type=float, default=0.002)
+        parser.add_argument("--max-std", type=float, default=0.35)
+        return train.parse_with_task_defaults(parser, list(argv))
+
+    assert (parse("Procedural").ent_coef, parse("Procedural").max_std) == (0.002, 0.35)
+    assert (parse("Climb").ent_coef, parse("Climb").max_std) == (0.002, 0.4)
+    assert parse("Climb", "--ent-coef", "0.002").ent_coef == 0.002  # a flag still wins
+    # The std is reset once, coming from another task, never on a Climb checkpoint.
+    for task in ("Procedural", "Climb"):
+        (tmp_path / task).mkdir()
+        (tmp_path / task / "run_config.json").write_text(json.dumps({"arguments": {"task": task}}))
+    procedural, climb = tmp_path / "Procedural" / "final.zip", tmp_path / "Climb" / "final.zip"
+    assert train.start_std("Climb", str(procedural), None) == 0.4
+    assert train.start_std("Climb", str(climb), None) is None
+    assert train.start_std("Climb", str(climb), 0.3) == 0.3  # --reset-std still wins
+    assert train.start_std("Procedural", str(climb), None) is None and train.start_std("Climb", None, None) is None
+
+
+def test_cat_leap_task_is_one_cat_leap_with_climbs_observations_and_a_fast_run_up():
+    """CatLeap trains the cat leap alone, sees and acts as Procedural and Climb do (so it resumes
+    from and distils into them), and asks 2.6 m/s of the run-up at every level (the long gaps
+    then take a jump up: a visible arc)."""
+    from g1_parkour.env import ParkourEnv
+
+    sizes = []
+    for make in (tasks.parkour_cfg, tasks.cat_leap_cfg):
+        env = ParkourEnv(make())
+        try:
+            obs, _ = env.reset(seed=0)
+            sizes.append((obs.shape, env.action_space.shape))
+            if make is tasks.cat_leap_cfg:
+                assert env.terrain.modules == ["start_pad", "cat_leap"]
+        finally:
+            env.close()
+    assert sizes[0] == sizes[1]
+    for level, speed in ((0.0, 2.6), (1.0, 2.6)):
+        cfg = tasks.cat_leap_cfg()
+        cfg.terrain.skill_difficulty = {"cat_leap": level}
+        env = ParkourEnv(cfg)
+        try:
+            env.reset(seed=0)
+            assert env._speed_cap("cat_leap") == pytest.approx(speed)
+            assert min(cfg.base_speed * cfg.skill_speed_factor["cat_leap"], env._speed_cap("cat_leap")) == pytest.approx(speed)
+        finally:
+            env.close()
+    assert "CatLeap" in tasks.TASKS

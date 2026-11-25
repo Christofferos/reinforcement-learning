@@ -21,7 +21,7 @@ from g1_parkour.terrain.parkour import TUNNEL_POST_LENGTH, TUNNEL_POST_WIDTH, ma
 
 def skill_env(skills=("hurdle", "climb"), num_modules=4, **terrain) -> ParkourEnv:
     cfg = tasks.parkour_cfg()
-    cfg.skill_speed_factor = {}  # skill levels only; the pace has its own tests
+    cfg.skill_speed_factor = {}  # skill levels only; the speed levels have their own tests
     cfg.skill_speed_curriculum = False  # and so do the skills' speed levels (tests/test_speed.py)
     cfg.terrain.params = {"num_modules": num_modules, "skills": skills}
     for key, value in terrain.items():
@@ -35,7 +35,7 @@ def test_procedural_uses_per_skill_levels_starting_at_the_task_level():
     env = ParkourEnv(cfg)
     try:
         state = env.curriculum_state()
-        assert state.pop("pace") == cfg.pace  # the speed curriculum's level travels with the skills'
+        assert "pace" not in state  # gone after procedural_0.0.27; the speed levels travel with the skills'
         speeds = {k[len("speed:"):] for k in list(state) if k.startswith("speed:") and state.pop(k)}
         assert speeds == (set(cfg.skill_speed_cap) | set(cfg.skill_speed_factor)) & set(cfg.terrain.params["skill_weights"])
         assert set(state) == set(cfg.terrain.params["skill_weights"])
@@ -78,10 +78,11 @@ def test_a_module_is_passed_at_its_last_waypoint_and_failed_where_the_episode_en
 
 
 def test_skills_move_one_step_on_their_own_windows():
-    env = skill_env(skill_window=4, difficulty=0.5)
+    # The specialists' 75% / 50%, so a window of 4 has a rate between them (Procedural's own are
+    # checked in test_procedural_promotes_at_half_of_its_noisy_attempts).
+    env = skill_env(skill_window=4, difficulty=0.5, skill_promote_rate=0.75, skill_demote_rate=0.5)
     try:
         env.reset(seed=0)
-        assert (env.cfg.terrain.skill_promote_rate, env.cfg.terrain.skill_demote_rate) == (0.75, 0.5)
         level = [("hurdle", True, "level", None)] * 3 + [("hurdle", False, "level", None)]  # 75%: promotes
         env._module_results = level + [("climb", False, "level", None)] * 3 + [("climb", True, "level", None)]
         env._update_curriculum(0.0)
@@ -98,6 +99,18 @@ def test_skills_move_one_step_on_their_own_windows():
         assert env._built_skill_difficulty == {"hurdle": 0.55, "climb": 0.45}  # the next course follows
     finally:
         env.close()
+
+
+def test_procedural_promotes_at_half_of_its_noisy_attempts():
+    """From procedural_0.0.27 (the user, 2026-11-18) Procedural's levels move up at 50% of the
+    training attempts passed and down under 30%: the ~70% goal is for noise-free evaluation. The
+    specialists keep the 75% / 50% their teachers trained at; the speed levels keep 75% / 50%."""
+    rates = lambda cfg: (cfg.terrain.skill_promote_rate, cfg.terrain.skill_demote_rate)
+    cfg = tasks.parkour_cfg()
+    assert rates(cfg) == (0.5, 0.3)
+    assert (cfg.skill_speed_promote_rate, cfg.skill_speed_demote_rate) == (0.75, 0.5)
+    for specialist in (tasks.climb_cfg, tasks.cat_leap_cfg, tasks.step_up_cfg, tasks.step_up_speed_cfg):
+        assert rates(specialist()) == (0.75, 0.5)
 
 
 def test_set_difficulty_takes_one_level_for_every_skill_or_named_skills():
@@ -137,7 +150,7 @@ def test_checkpoints_save_and_restore_per_skill_levels(tmp_path):
         checkpoint = tmp_path / "checkpoint_100_steps.zip"
         train.state_path(checkpoint).write_text(json.dumps({"num_timesteps": 100, "difficulties": [0.7, 0.75]}))
         assert train.restore_difficulties(venv, checkpoint, num_envs=2) == [0.7, 0.75]
-        skills = lambda env: {k: v for k, v in env.curriculum_state().items() if k != "pace" and not k.startswith("speed:")}
+        skills = lambda env: {k: v for k, v in env.curriculum_state().items() if not k.startswith("speed:")}
         assert set(skills(real[0]).values()) == {0.7} and set(skills(real[1]).values()) == {0.75}
         real[0].set_difficulty({"hurdle": 0.55})
         callback = train.ProgressCallback(tmp_path, None, eval_every=1000)
@@ -150,6 +163,15 @@ def test_checkpoints_save_and_restore_per_skill_levels(tmp_path):
         assert real[0].curriculum_state() == saved[0]
     finally:
         venv.close()
+
+
+def test_training_logs_print_each_modules_level_and_speed_on_its_own_line():
+    """The user, 2026-11-19: ``air_vent d=1.00`` then ``air_vent s=4.40``, one line each, not one dict."""
+    from scripts import train
+
+    state = {"air_vent": 1.0, "gap": 0.0, "speed:air_vent": 4.4}
+    assert train.format_levels(state).splitlines() == ["air_vent d=1.00", "air_vent s=4.40", "gap d=0.00"]
+    assert train.format_levels(0.5) == "d=0.50"
 
 
 def test_play_uses_each_skills_saved_level_and_the_task_level_for_new_skills(tmp_path):
@@ -165,14 +187,14 @@ def test_play_uses_each_skills_saved_level_and_the_task_level_for_new_skills(tmp
     env = ParkourEnv(cfg)
     try:
         levels = {k: v for k, v in env.curriculum_state().items() if not k.startswith("speed:")}
-        assert levels == {"hurdle": 0.35, "climb": 0.6, "water_tank": cfg.terrain.difficulty, "pace": cfg.pace}
+        assert levels == {"hurdle": 0.35, "climb": 0.6, "water_tank": cfg.terrain.difficulty}
     finally:
         env.close()
     cfg = tasks.parkour_cfg()
     assert play.configure_difficulty(cfg, 0.9, str(checkpoint)) == "--difficulty"
     env = ParkourEnv(cfg)
     try:
-        assert {v for k, v in env.curriculum_state().items() if k != "pace" and not k.startswith("speed:")} == {0.9}
+        assert {v for k, v in env.curriculum_state().items() if not k.startswith("speed:")} == {0.9}
     finally:
         env.close()
 
@@ -288,15 +310,14 @@ def test_mastered_skills_are_kept_up_with_fewer_modules():
         plain.close()
 
 
-def test_procedural_scales_practice_by_level():
+def test_procedural_draws_skills_by_weight_alone_at_any_level():
+    """From procedural_0.0.25 (the user: about equal practice): no scaling by level."""
     cfg = tasks.parkour_cfg()
-    assert cfg.terrain.skill_maintain_share == 0.25
+    assert cfg.terrain.skill_maintain_share is None
     env = ParkourEnv(cfg)
     try:
         env.set_difficulty({"hurdle": 0.6, "ramp": 1.0})
-        weights, base = env._skill_sampling_weights(), cfg.terrain.params["skill_weights"]
-        assert weights["hurdle"] == pytest.approx(base["hurdle"] * 0.55)
-        assert weights["ramp"] == pytest.approx(base["ramp"] * 0.25)
+        assert env._skill_sampling_weights() == cfg.terrain.params["skill_weights"]
     finally:
         env.close()
 
@@ -324,6 +345,56 @@ def test_training_courses_mix_review_and_preview_modules_around_the_levels():
     again = make_parkour(np.random.default_rng(0), num_modules=8, skills=tuple(levels), skill_difficulty=levels,
                          review_share=0.0, preview_share=0.0)
     assert [b.pos for b in plain.boxes] == [b.pos for b in again.boxes] and set(plain.module_kinds[1:]) == {"level"}
+
+
+def test_review_weights_draw_easier_levels_by_band():
+    levels = {"hurdle": 0.6}
+    weights = np.zeros(20)
+    weights[2] = 1.0  # all the weight on 0.10-0.15
+    course = make_parkour(np.random.default_rng(0), num_modules=200, skills=("hurdle",), skill_difficulty=levels,
+                          review_share=0.5, review_weights={"hurdle": weights})
+    reviews = [level for kind, level in zip(course.module_kinds, course.module_levels) if kind == "review"]
+    assert reviews and all(0.10 <= level < 0.15 for level in reviews)
+    assert [level for kind, level in zip(course.module_kinds, course.module_levels) if kind == "level"][0] == 0.6
+    # A band the level cuts is drawn only up to the level; bands above it never.
+    weights = np.ones(20)
+    course = make_parkour(np.random.default_rng(1), num_modules=200, skills=("hurdle",),
+                          skill_difficulty={"hurdle": 0.12}, review_share=1.0, review_weights={"hurdle": weights})
+    assert max(course.module_levels[1:]) < 0.12
+
+
+def test_climb_reviews_ledges_by_how_often_they_fail():
+    cfg = tasks.TASKS["Climb"]()
+    assert cfg.terrain.skill_review_by_failure == ("ledge",)
+    env = ParkourEnv(cfg)
+    try:
+        bands = env._review_results["ledge"]
+        assert len(bands) == 20
+        untried = env._review_weights()["ledge"]
+        assert untried == pytest.approx([env.REVIEW_FLOOR + 0.5] * 20)
+        bands[0].extend([False] * 20)
+        bands[5].extend([True] * 20)
+        weights = env._review_weights()["ledge"]
+        assert weights[0] == pytest.approx(env.REVIEW_FLOOR + 21 / 22)
+        assert weights[5] == pytest.approx(env.REVIEW_FLOOR + 1 / 22)
+        # A review climb is noted in its height band, a climb at the level is not.
+        env.reset(seed=0)
+        module = 1
+        env.terrain.module_kinds[module], env.terrain.module_levels[module] = "review", 0.27
+        env._start_stage = None
+        bands[5].clear()
+        env._record_module(module, False)
+        assert list(bands[5]) == [False]
+        env.terrain.module_kinds[module] = "level"
+        env._record_module(module, True)
+        assert list(bands[5]) == [False]
+    finally:
+        env.close()
+    env = ParkourEnv(tasks.parkour_cfg())
+    try:
+        assert set(env._review_results) == {"ledge", "cat_leap"}  # Procedural reviews its ledges and cat leaps so too
+    finally:
+        env.close()
 
 
 def test_review_and_preview_apply_in_training_only():
@@ -468,7 +539,7 @@ def test_playback_courses_can_draw_every_module():
             seen.update(env.terrain.modules[1:])
         assert set(seen) == set(MODULES) - set(play.LEFT_OUT) and "trampoline" in play.LEFT_OUT
         state = {k: v for k, v in env.curriculum_state().items() if not k.startswith("speed:")}
-        assert set(EXPERIMENTAL_SKILLS) - set(play.LEFT_OUT) <= set(state) and state.pop("pace") == cfg.pace
+        assert set(EXPERIMENTAL_SKILLS) - set(play.LEFT_OUT) <= set(state)
         assert set(state.values()) == {0.5}
     finally:
         env.close()
@@ -502,3 +573,24 @@ def test_each_playback_session_starts_from_its_own_seed_unless_one_is_given():
 
     assert play.session_seed(7) == 7  # --seed replays a session
     assert len({play.session_seed(None) for _ in range(20)}) > 1  # otherwise every session differs
+
+
+def test_a_skill_can_review_more_often_than_the_rest():
+    """``review_shares`` gives one skill its own share of easier modules (the ledge's 0.5 in
+    Procedural) while every other skill keeps the shared one."""
+    from g1_parkour.terrain.parkour import make_parkour
+    kinds = {"ledge": [], "run": []}
+    for seed in range(60):
+        spec = make_parkour(np.random.default_rng(seed), num_modules=8, skills=("ledge", "run"),
+                            skill_difficulty={"ledge": 0.8, "run": 0.8}, review_share=0.1,
+                            review_shares={"ledge": 0.6})
+        for name, kind in zip(spec.modules, spec.module_kinds):
+            if name in kinds:
+                kinds[name].append(kind == "review")
+    assert np.mean(kinds["ledge"]) > 0.45 and np.mean(kinds["run"]) < 0.2
+
+
+def test_procedural_reviews_half_its_ledges():
+    from g1_parkour import tasks
+    cfg = tasks.parkour_cfg()
+    assert cfg.terrain.skill_review_shares == {"ledge": 0.5, "cat_leap": 0.5} and cfg.terrain.skill_review_share == 0.2

@@ -11,6 +11,9 @@ Examples::
     python scripts/play.py Procedural --checkpoint models/<run>/final.zip
     python scripts/play.py Procedural --checkpoint models/<run>/final.zip --difficulty 0.3
     python scripts/play.py Procedural --skills water_tank --difficulty 1   # one module type only
+    python scripts/play.py Climb --checkpoint models/<run>/final.zip --climb-stage press --motion-start
+    python scripts/play.py Climb --checkpoint models/<run>/final.zip --climb-stage all --viewer none --episodes 10
+    python scripts/play.py StepUp --checkpoint models/<run>/final.zip --climb-stage step_up  # climb's or hurdle's
 
 Playback fixes the terrain difficulty with the curriculum off: ``--difficulty`` for every
 module if given, otherwise the levels saved with the checkpoint (``.state.json``; each skill's
@@ -22,6 +25,12 @@ Procedural courses draw from every module but those in ``LEFT_OUT`` (the trampol
 experimental ones included, each equally likely, so evaluation sees them all; ``--training-mix``
 draws only the training skills, also each equally likely, and ``--skills`` names the modules
 (the trampoline too).
+
+``--climb-stage all`` plays ``--episodes`` climbs from each Climb stage in turn, bottom up, and
+ends with a table per stage: how many passed (stood on the top and walked to the ledge's end, as
+training's stage curriculum counts it), how they ended, the furthest stage pose each climb came
+within reach of (``stage_pose``'s measure), and how many began mid-push. Without ``--checkpoint``
+the actions are zero, the joints held at the standing pose's targets.
 """
 
 from __future__ import annotations
@@ -30,6 +39,8 @@ import argparse
 import json
 import sys
 import time
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -38,10 +49,16 @@ import gymnasium as gym  # noqa: E402
 import numpy as np  # noqa: E402
 
 from g1_parkour import tasks  # noqa: E402,F401
+from g1_parkour.climb_motions import CLIMB_MOTIONS  # noqa: E402
+from g1_parkour.climb_starts import STAGE_SETS  # noqa: E402
 
 
-def load_policy(checkpoint: str, algo: str):
+def load_policy(checkpoint: str, algo: str, env=None):
+    """Load ``checkpoint``; with ``env``, its action outputs are rescaled to the env's action
+    scales from the ones it trained with (``checkpoints.match_action_scale``)."""
     from stable_baselines3 import PPO, SAC
+
+    from g1_parkour.checkpoints import match_action_scale
 
     algos = {"PPO": PPO, "SAC": SAC}
     try:
@@ -50,7 +67,11 @@ def load_policy(checkpoint: str, algo: str):
         algos["TQC"] = TQC
     except ImportError:
         pass
-    return algos[algo].load(checkpoint)
+    model = algos[algo].load(checkpoint)
+    if env is not None:
+        for index, old, new in match_action_scale(model, checkpoint, env):
+            print(f"action {index}: scale {old:g} -> {new:g}, policy output rescaled to match")
+    return model
 
 
 def load_obs_normalizer(checkpoint: str):
@@ -106,14 +127,15 @@ def session_seed(requested: int | None) -> int:
     return int(np.random.default_rng().integers(0, 1_000_000)) if requested is None else requested
 
 
-LEFT_OUT = ("trampoline",)
-"""Modules playback leaves out unless named with ``--skills``."""
+LEFT_OUT = ("trampoline", "wall_run")
+"""Modules playback leaves out unless named with ``--skills``: the wall run, not trained yet."""
 
 
 def configure_skills(cfg, skills: list[str] | None, training_mix: bool) -> str:
     """Pick the modules playback courses draw from, each equally likely, and say which: ``skills``
-    if named, the training skills with ``training_mix``, otherwise every module but ``LEFT_OUT``
-    (experimental ones included). Only parkour courses have modules."""
+    if named, the training skills with ``training_mix`` or for a task that names its modules
+    (Climb), otherwise every module but ``LEFT_OUT`` (experimental ones included). Only parkour
+    courses have modules."""
     from g1_parkour.terrain.parkour import MODULES
 
     if cfg.terrain.kind != "parkour":
@@ -121,7 +143,7 @@ def configure_skills(cfg, skills: list[str] | None, training_mix: bool) -> str:
     if skills:
         cfg.terrain.params = {**cfg.terrain.params, "skills": tuple(skills)}
         return f"modules: {', '.join(skills)}"
-    if training_mix:
+    if training_mix or "skills" in cfg.terrain.params:  # a task with modules of its own (Climb) keeps them
         chosen = tasks.equal_module_mix(cfg)
         return f"modules: the {len(chosen)} training skills, equally likely"
     chosen = tasks.equal_module_mix(cfg, tuple(m for m in MODULES if m not in LEFT_OUT))
@@ -188,6 +210,21 @@ def main() -> None:
     parser.add_argument("--training-mix", action="store_true",
                         help="Procedural courses from the training skills only, each equally often; by default "
                              "playback draws every module but the trampoline, equally often")
+    started = dict.fromkeys(stage for stages in STAGE_SETS.values() for stage in stages.start_stages(CLIMB_MOTIONS))
+    # The step-ups' poses by their module-generic names: step_up is climb_step_up on a climb and
+    # hurdle_step_up on a hurdle, whichever the course has (ParkourEnv._draw_stage_start).
+    generic = dict.fromkeys(stage.split("_", 1)[1] for stages in STAGE_SETS.values() if stages.module_speed
+                            for stage in stages.stages)
+    parser.add_argument("--climb-stage", choices=(*started, *generic, "all"), default=None,
+                        help="start every episode from this stage pose on the course's ledge or wall (courses "
+                             "without one start as usual), e.g. Climb --climb-stage kneel, CatLeap --climb-stage "
+                             "cat_hang, StepUp --climb-stage step_up (the climb's or the hurdle's, whichever "
+                             "the course has; also plant, drive, over, step_down); the task's own stages only. "
+                             "'all': --episodes from each of the task's stages in turn, then a table of how each did")
+    parser.add_argument("--motion-start", action=argparse.BooleanOptionalAction, default=None,
+                        help="with --climb-stage, start every episode partway along a push recorded out of the "
+                             "stage (climb_motions; the still pose for a stage without one), or with "
+                             "--no-motion-start always from the still pose; by default as the task trains")
     args = parser.parse_args()
     if args.difficulty is not None and not 0.0 <= args.difficulty <= 1.0:
         parser.error("difficulty must be in [0, 1]")
@@ -195,6 +232,8 @@ def main() -> None:
     args.seed = session_seed(args.seed)
     print(f"seed {args.seed} (--seed {args.seed} replays these courses)")
     cfg = tasks.TASKS[args.task]()
+    if args.motion_start is not None:
+        cfg.events = replace(cfg.events, stage_motion_share=1.0 if args.motion_start else 0.0)
     source = configure_difficulty(cfg, args.difficulty, args.checkpoint)
     mix = configure_skills(cfg, args.skills, args.training_mix)
     if mix:
@@ -210,7 +249,7 @@ def main() -> None:
         render_mode=None if args.viewer == "none" else "human",
         camera_name=args.camera,
     )
-    policy = load_policy(args.checkpoint, args.algo) if args.checkpoint else None
+    policy = load_policy(args.checkpoint, args.algo, env) if args.checkpoint else None
     normalize = load_obs_normalizer(args.checkpoint) if args.checkpoint else (lambda obs: obs)
 
     if args.until_fall:
@@ -226,8 +265,18 @@ def main() -> None:
         term.lateral_limit = 12.0
         term.backward_limit = 8.0
 
-    for episode in range(args.episodes):
-        obs, info = env.reset(seed=args.seed + episode)
+    stage_set = env.unwrapped._stage_set  # the task's: Climb's mantle, the cat leap's
+    stages = [args.climb_stage]
+    if args.climb_stage == "all":  # those that start on this course's ledge or wall (a push made for its height)
+        from g1_parkour.terrain.actors import LedgeActor
+
+        env.reset(seed=args.seed)
+        ledge = next((a for a in env.unwrapped._actors if isinstance(a, LedgeActor)), None)
+        stages = [stage for stage in reversed(env.unwrapped._climb_stages.stages)
+                  if ledge is None or env.unwrapped._starts_on(stage, ledge.rise)]
+    results = {stage: [] for stage in stages if stage}  # per stage: (passed, ending, furthest, moving)
+    for stage, episode in ((stage, episode) for stage in stages for episode in range(args.episodes)):
+        obs, info = env.reset(seed=args.seed + episode, options={"climb_stage": stage} if stage else None)
 
         # The viewer window only exists after the first render; the env keeps it across resets.
         if args.viewer == "human" and not args.windowed:
@@ -240,12 +289,18 @@ def main() -> None:
         step_dt = env.unwrapped.dt
         next_step = time.perf_counter()
         print(f"episode {episode}: modules = {' -> '.join(info['terrain_modules'])}")
+        started_as = env.unwrapped._start_stage or stage  # a generic name's actual stage (step_up: climb_step_up)
+        if stage:
+            speed = float(np.linalg.norm(env.unwrapped.data.qvel[:3]))
+            print(f"  {started_as} start: " + (f"mid-push, moving {speed:.2f} m/s" if speed > 1e-6 else "still pose"))
+        furthest = -1  # the furthest stage pose reached along the climb's path, as stage_pose scores it
         while True:
             if policy is None:
                 action = np.zeros(env.action_space.shape)
             else:
                 action, _ = policy.predict(normalize(obs), deterministic=True)
             obs, reward, terminated, truncated, info = env.step(action)
+            furthest = max(furthest, env.unwrapped._pose_stage)
             if args.viewer == "human":
                 # Pace playback to args.speed * real time (1 step = dt of sim time).
                 next_step += step_dt / max(args.speed, 1e-6)
@@ -262,8 +317,30 @@ def main() -> None:
                     f"completion={info['course_completion']:.0%} "
                     f"end={info['termination'] or 'timeout'} x={info['x_position']:.1f}"
                 )
+                if stage:
+                    passed = any(p for _, p, kind in info.get("module_practice_results", []) if kind == f"stage_{started_as}")
+                    path = env.unwrapped._pose_order  # the climb's: a hang's is hang, support, ...
+                    results[stage].append((passed, info["termination"] or "timeout",
+                                           path[furthest] if furthest >= 0 else "-", speed > 1e-6))
                 break
     env.close()
+    if args.climb_stage == "all":
+        print_stage_table(results, stage_set.order)
+
+
+def print_stage_table(results: dict[str, list[tuple[bool, str, str, bool]]], order: tuple[str, ...]) -> None:
+    """Per stage: climbs passed, endings, the furthest stage reached (the most common one, and
+    the best, the one nearest the top), and the starts made mid-push."""
+    order = list(order)
+    print(f"\n{'stage':14s} {'passed':>7s}  {'mid-push':>8s}  {'furthest (most / best)':26s} endings")
+    for stage, runs in results.items():
+        if not runs:
+            continue
+        reached = Counter(f for _, _, f, _ in runs)
+        best = max((f for _, _, f, _ in runs), key=lambda f: order.index(f) if f in order else -1)
+        endings = ", ".join(f"{end} {n}" for end, n in Counter(end for _, end, _, _ in runs).most_common())
+        print(f"{stage:14s} {sum(p for p, _, _, _ in runs):3d}/{len(runs):<3d}  {sum(m for *_, m in runs):4d}/{len(runs):<3d}  "
+              f"{reached.most_common(1)[0][0] + ' / ' + best:26s} {endings}")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from .camera import EYE_MOUNT, STABLE_EGOCENTRIC
-from .robots import RobotSpec
+from .robots import ASSETS_DIR, RobotSpec
 from .terrain.core import TERRAIN_GEOM_ATTRS, TerrainSpec
 from .terrain.parkour import ICE_SLIDE_REFLECTANCE
 
@@ -70,6 +70,18 @@ SHARED_ASSETS += "\n".join(
     f'shininess="0.95" reflectance="{reflectance:g}"/>'
     for k, reflectance in enumerate(ICE_SLIDE_REFLECTANCE)
 ) + "\n"
+
+VISUAL_ASSETS = f"""
+    <!-- Decoration's textures, loaded only when the scene renders (build_scene_xml's visuals):
+         the wall run's face, brick tiling every metre and a graffiti piece on a plaster panel
+         (scripts/make_wall_art.py; opaque: MuJoCo draws a texture's alpha as colour). -->
+    <texture name="WallBrickTex" type="2d" file="{ASSETS_DIR / 'wall_run_brick.png'}"/>
+    <material name="WallBrick" texture="WallBrickTex" texrepeat="1 1" texuniform="true" specular="0.05" shininess="0.05"/>
+    <texture name="WallGraffitiTex" type="2d" file="{ASSETS_DIR / 'wall_run_graffiti.png'}"/>
+    <material name="WallGraffiti" texture="WallGraffitiTex" texrepeat="1 1" specular="0.2" shininess="0.3"/>
+    <texture name="WallGraffitiRightTex" type="2d" file="{ASSETS_DIR / 'wall_run_graffiti_right.png'}"/>
+    <material name="WallGraffitiRight" texture="WallGraffitiRightTex" texrepeat="1 1" specular="0.2" shininess="0.3"/>
+"""
 
 
 def _track_and_field_xml(ground_z: float, course_length: float) -> list[str]:
@@ -201,6 +213,7 @@ def build_scene_xml(
   </visual>
   <asset>
 {SHARED_ASSETS}
+{VISUAL_ASSETS if visuals else ""}
 {robot.asset_xml}
 {chr(10).join(hfield_assets)}
   </asset>

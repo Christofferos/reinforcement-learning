@@ -56,11 +56,23 @@ class TerrainCfg:
     """Per-skill training only: the share of modules built at a random easier level (uniform
     below the skill's), so easier instances are not forgotten. They do not count toward the
     skill's promotion. Off while the curriculum is off (evaluation, playback)."""
+    skill_review_shares: dict[str, float] = field(default_factory=dict)
+    """Per skill, its own ``skill_review_share`` in place of the shared one."""
+    skill_review_by_failure: tuple[str, ...] = ()
+    """Skills whose review level is drawn by how often it fails instead of uniformly: a
+    ``difficulty_step`` wide band below the level, weighted by its recent review attempts'
+    failure rate (``ParkourEnv._review_weights``), then uniform inside it. Uniform draws gave
+    climb_0.0.17's lowest ledges ~1% of its modules at level 0.8, and its tall-ledge climb pitched
+    over the 0.55 m one (37/40 -> 11/40)."""
     skill_preview_share: float = 0.0
     skill_preview_range: float = 0.1
     """Per-skill training only: the share of modules built up to ``skill_preview_range`` above
     the skill's level, a look at what promotion brings. Also not counted, also off without the
     curriculum."""
+    skill_level_floor: dict[str, float] = field(default_factory=dict)
+    """Per skill, the lowest its difficulty level is demoted to (the user, 2026-11-16): StepUp keeps
+    its hurdles and climbs at 0.7 or more, so they stay tall. step_up_0.0.2 demoted both to 0 on
+    unclean passes and fell from 15/30 to 5/20 top-level hurdles in 3.5 h."""
     skill_promote_rate: float = 0.85
     skill_demote_rate: float = 0.6
     """Promote a skill when at least ``skill_promote_rate`` of its window passed; demote it
@@ -87,28 +99,32 @@ class ParkourEnvCfg:
     zero_command_prob: float = 0.0
     """Fraction of episodes whose waypoint speeds are all zero (stand-and-balance practice)."""
     skill_speed_factor: dict[str, float] = field(default_factory=dict)
-    """Per-skill speed commands (parkour courses): each waypoint asks for ``pace`` times its
+    """Per-skill speed commands (parkour courses): each waypoint asks for ``base_speed`` times its
     module's factor (``default_speed_factor`` on the start and finish pads), within
     ``speed_jitter``. Replaces ``command_speed_range``'s sampling and the modules' speed boosts
     (``command_speed_range`` still turns the speed command on). Empty keeps those."""
     skill_speed_cap: dict[str, float | tuple[float, float]] = field(default_factory=dict)
-    """m/s a skill's commands never exceed, whatever the pace: obstacles to take slowly stay
-    slow as the pace rises, and only the open, fast modules keep growing with it. A (level 0,
-    level 1) pair rises with the skill's level instead."""
+    """m/s a skill's commands never exceed: obstacles to take slowly stay slow, and only the open,
+    fast modules (no cap) keep speeding up. A (level 0, level 1) pair rises with the skill's level
+    instead."""
     default_speed_factor: float = 0.6
     speed_jitter: float = 0.15
-    pace: float = 2.0
-    """Starting pace, m/s: what a factor-1 module (a run) asks for."""
-    pace_range: tuple[float, float] = (1.0, 5.0)
+    base_speed: float = 2.0
+    """m/s a factor-1 module (a run) asks for before any speed level: where each skill's speed level
+    starts and its floor (times its factor, at most its cap), and the start and finish pads (times
+    ``default_speed_factor``). It was the pace until procedural_0.0.27, a course-wide speed
+    curriculum that rose 0.1 m/s when the sprints covered 80% of their commands; once each skill had
+    its own speed level it set only the pads and sat at its 2.0 floor (2.05 in 0.0.27), so it went
+    (the user, 2026-11-19)."""
     skill_speed_curriculum: bool = False
     """Per-skill training: each skill with a speed factor or cap gets its own speed level, its
-    commanded speed in place of the pace's, starting at what it asked for (the pace times its
-    factor, at most its cap) and moved by its module attempts like its level: up
+    commanded speed, starting at ``base_speed`` times its factor (at most its cap) and moved by
+    its module attempts like its level: up
     ``skill_speed_step`` once ``skill_promote_rate`` of a window passed *at speed* (passed,
     covering at least ``skill_speed_covered`` of the commanded speed on the module), down one
     below ``skill_demote_rate``, between ``skill_speed_floor`` and the cap plus
-    ``skill_speed_headroom`` (no ceiling for a skill without a cap, such as a run). The pace
-    then still sets the start and finish pads. A skill then speeds up only while it keeps passing at speed.
+    ``skill_speed_headroom`` (no ceiling for a skill without a cap, such as a run). A skill then
+    speeds up only while it keeps passing at speed.
     Saved with the levels as ``"speed:<skill>"``."""
     skill_speed_gap: float = 1.0
     """An attempt is at speed only if the robot also averaged within this many m/s of the
@@ -118,15 +134,39 @@ class ParkourEnvCfg:
     skill_speed_step: float = 0.25
     skill_speed_covered: float = 0.75
     skill_speed_floor: float = 0.5
-    pace_step: float = 0.1
-    pace_window: int = 20
-    pace_promote: float = 0.8
-    pace_demote: float = 0.6
-    """With the terrain curriculum on, each worker raises its pace a step once a window of
-    ``pace_window`` episodes covered at least ``pace_promote`` of the commanded speed, and lowers
-    it under ``pace_demote``. Covered speed is command-weighted: each step's speed toward its
-    waypoint, capped at the command, over the commands' sum, so a slow module walked fast does
-    not hide a run walked slowly."""
+    """The lowest any skill's speed level goes. A skill's own floor is higher where it starts
+    higher: ``base_speed`` times its factor, at most its cap (the env's ``_speed_floor``;
+    stairs up 0.7 m/s, a run 2.0), so failing never slows a skill below where it began.
+    procedural_0.0.16's stairs up sank 1.34 -> 0.62 m/s and its climb 1.11 -> 0.75 while their
+    levels slipped, every failure counting against the speed too."""
+    skill_speed_floors: dict[str, float] = field(default_factory=dict)
+    """m/s floors for named skills, over the rule above: obstacles that need momentum. Played on
+    single modules at level 0.9 (40 each, 2026-11-11), procedural_0.0.14 passed climbs 4 at 0.6 m/s
+    and 13 at 1.1, hurdles 14 at 0.8 and 20 at 2.15, stairs up 33 at 0.7 and 37 at 1.35
+    (0.0.16: 8 and 10, 5 and 25, 31 and 33): a slow command, not a lost skill, failed them."""
+    skill_speed_promote_rate: float | None = None
+    skill_speed_demote_rate: float | None = None
+    """The speed levels' own promote and demote rates (shares of a window passed at speed); None
+    takes the difficulty levels' (``TerrainCfg.skill_promote_rate`` / ``skill_demote_rate``). At
+    those (0.75 / 0.5) every skill settled where ~60% of attempts passed at speed (0.0.14 and
+    0.0.16); 0.7 / 0.4 (the user's, 2026-11-11) settles nearer 55% at a higher speed."""
+    skill_speed_fixed: dict[str, float] = field(default_factory=dict)
+    """Skills whose speed level is held at this many m/s whatever their attempts: the ledge's
+    run-up (1.8 m/s, what the Climb teacher trained at), which the curriculum sank to the 0.5 m/s
+    floor in procedural_0.0.16 while no whole climb passed."""
+    skill_speed_max: float = float("inf")
+    """The hard ceiling on every speed level, whatever a skill's cap and headroom (the user,
+    2026-11-16: 5 m/s). Without one procedural_0.0.23's run level climbed to 17.5 m/s."""
+    skill_speed_reach: float = 0.0
+    """A module attempt counts for its skill's speed level only if the speed profile's command on it
+    reached this share of the module's target (its speed level, jittered); else neither way. The
+    profile ramps the command at ``speed_accel`` from the speed the robot entered at, so on a short
+    module it may never ask for the level: procedural_0.0.23's runs were asked ~3.7 m/s at a 17.5 m/s
+    level and passed "at speed" against the ramp, so the level never stopped climbing."""
+    skill_speed_slow_share: float = 0.0
+    """Share of a speed-curriculum skill's modules commanded slower (the user, 2026-11-16: to keep
+    the skill stable at any speed): uniform between its floor and its level. They count for its
+    difficulty level, never for its speed level. Not for ``skill_speed_fixed`` skills."""
     speed_accel: float | None = None
     speed_decel: float | None = None
     """m/s² of the speed profile at waypoint boundaries; None keeps each waypoint's command
@@ -136,6 +176,19 @@ class ParkourEnvCfg:
     the boundary), as sqrt(next² + 2 * decel * distance left): slow into the next module. Before
     a faster module, a module's last ``TerrainSpec.waypoint_exit_flat`` metres (its flat run-out,
     less ``speed_up_recovery``) already speed up towards it: fast out of the module."""
+    clean_step_skills: tuple[str, ...] = ()
+    """Skills whose module attempts count as at speed only if no foot or shin touched its face (a
+    hurdle's or climb's riser, within ``ParkourEnv.STEP_FACE_NEAR``) on the way (the user,
+    2026-11-16: a clean step, not a stumble saved after the obstacle): a stumble never speeds the
+    skill up, and a skill that stumbles slows down. For the speed level only: step_up_0.0.2 also
+    failed such passes for the difficulty level, and both skills were demoted to 0, a 0.20 m
+    hurdle touched on 11/20 runs."""
+    speed_accel_skills: dict[str, float] = field(default_factory=dict)
+    """m/s² the profile ramps up at on these skills' modules instead of ``speed_accel`` (the user,
+    2026-11-16): open sprint modules whose target was never reached on the module at 2 m/s².
+    procedural_0.0.24's runs, at a 4.15 m/s level, were asked 3.81 m/s on average and 4.73 at
+    most. Used rising within such a module and speeding up over the run-out before one; slowing
+    down stays at ``speed_decel``."""
     speed_up_recovery: float = 0.6
     """Metres of a module's flat run-out kept at its own speed, past its last hazard, before
     the robot speeds up for a faster module ahead."""
@@ -149,11 +202,13 @@ class ParkourEnvCfg:
     """Multiplies ``position_action_scale`` for the actuators whose names end in a key (``hip_y``
     matches both hips), widening the targets those joints can reach; the joints' own limits
     still clip them."""
-    pace_skills: tuple[str, ...] = ()
-    """The skills whose modules judge the pace (their steps alone count toward the covered
-    share); empty counts every step with a command."""
     nominal_base_height: float = 1.25
     debug_scan_markers: bool = False
+    ledge_grip: bool = False
+    """Hands that grip a ledge's top (``LedgeActor``): a hand landing on it is pinned there, free
+    to turn, until both knees are on the top and the hips past its edge, whatever it carries;
+    lifting the arm does not let go (2026-11-01).
+    The robot's hands are spheres that can only push; gripping, they can pull and cannot slide."""
     water_physics: bool = True
     """Buoyancy and drag inside the terrain's water volumes (``water_tank``). Courses without
     water never compute them; turning this off is for benchmarking."""

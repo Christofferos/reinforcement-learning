@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import mujoco
 import numpy as np
@@ -15,6 +15,42 @@ class EventCfg:
     """Uniform yaw perturbation at spawn, radians."""
     reset_along_course: bool = False
     """Spawn at a random waypoint instead of the start (terrain curriculum trick)."""
+    module_start_share: float = 0.0
+    """Training only (terrain curriculum on): the share of resets, among courses with a practice
+    start (``TerrainSpec.practice_starts``, such as a ledge's foot), that begin at one of them
+    instead of the start pad, for more attempts at a hard skill without taking modules from the
+    others: the course past it is run as usual."""
+    climb_start_share: float = 0.0
+    """Of those practice starts at a ledge, the share that begin mid-climb instead, from a state
+    an earlier climb on a ledge of about the same height passed through (``climb_starts``),
+    failed climbs' drawn more often; the ledge's foot when none is saved yet."""
+    stage_sets: tuple[str, ...] = ("climb",)
+    """The stage sets (``climb_starts.STAGE_SETS``) whose obstacles' poses starts are drawn from and
+    climbs scored along: each staged obstacle (``LedgeActor``, ``StepActor``) names its own
+    (``stage_set``), and one whose set is not here has none. The first is the task's own (its
+    curriculum's frontier is logged): the ledge's mantle, ``"cat_leap"``, and Procedural's
+    ``"step_climb"`` and ``"step_hurdle"``."""
+    stage_set_weights: dict[str, float] = field(default_factory=dict)
+    """How often a stage start goes to each set's obstacles, among those on the course (1 unless
+    named): the share of training a set's poses get."""
+    climb_stage_share: float = 0.0
+    """Training only (terrain curriculum on): the share of resets, among courses with a ledge,
+    that start from a hand-set pose on it (``climb_starts.CLIMB_STAGES``), drawn by the worker's
+    stage curriculum (``ClimbStages``). Its results train the stages, not the ledge's height."""
+    stage_motion_share: float = 0.0
+    """Of stage starts from a stage with recorded pushes (``climb_motions.CLIMB_MOTIONS``), the
+    share that begin partway along one instead of from the still pose, velocities and all:
+    DeepMimic's starts along a reference motion. climb_0.0.6 held every still pose until the
+    stall; a push that works was never felt. Their results count as the stage's."""
+    stage_yaw_range: float = 0.0
+    """Uniform yaw, radians, a stage pose is turned by about its root: Procedural reaches its
+    ledges at an angle, and every stage start used to face the wall square on."""
+    stage_lateral_range: float = 0.0
+    """Uniform metres a stage pose is moved along the ledge, off its centre line."""
+    stage_velocity_noise: float = 0.0
+    """Uniform m/s added to each axis of the root's velocity at a start from a stage pose in
+    motion (a pose with a velocity, not a recorded push's state): the cat leap's flight and its
+    unstable moves up the wall, so no two starts move alike."""
 
     push_robot: bool = False
     push_interval_steps: int = 200

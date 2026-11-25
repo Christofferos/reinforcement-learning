@@ -36,6 +36,11 @@ class ObservationCfg:
     scan_shape: tuple[int, int] = (9, 5)
     scan_max_depth: float = 3.0
     scan_clip: tuple[float, float] = (-1.0, 1.5)
+    scan_ray_lift: float = 0.0
+    """Metres above the scan's origin (0.1 m over the torso) its rays start. Distances still count
+    from the origin, so every surface below it reads as before and a miss as deep, while a top up
+    to this much higher reads its own height: one around a ray's start reads as at the start (a
+    wall), which made every ledge over ~1.37 m look the same from a standing robot."""
     overhead_offsets: tuple[float, ...] = (0.0, 0.2, 0.4)
     """Forward offsets of the upward rays. Spaced closer than the 0.24 m tunnel bar so it is
     never between rays; 0.5 m spacing missed it while its centre was 0.13-0.38 m ahead."""
@@ -124,7 +129,8 @@ def height_scan(
 
     Returns ``(relative_heights, hit_points)`` where ``relative_heights`` is the base
     height above the terrain sample and ``hit_points`` are world-space hits (for debug
-    markers).  Misses are clamped to ``scan_max_depth``. Rays pass through ``ceilings``.
+    markers).  Misses are clamped to ``scan_max_depth``. Rays pass through ``ceilings``. They
+    start ``scan_ray_lift`` above ``origin``, and a top above it reads a negative depth.
     """
     cos_y, sin_y = np.cos(yaw), np.sin(yaw)
     points = cfg.scan_points
@@ -133,14 +139,13 @@ def height_scan(
 
     heights = np.empty(len(points))
     hits = np.empty((len(points), 3))
-    starts = np.column_stack([world_x, world_y, np.full(len(points), origin[2])])
+    starts = np.column_stack([world_x, world_y, np.full(len(points), origin[2] + cfg.scan_ray_lift)])
     in_wall = np.zeros(len(points), dtype=bool)
     for wall in walls:  # one vectorised check per wall instead of one call per ray
         in_wall |= _inside_box_points(model, data, wall, starts)
     for i in range(len(points)):
-        dist = 0.0 if in_wall[i] else ground_ray(model, data, starts[i], ceilings)
-        if dist < 0 or dist > cfg.scan_max_depth:
-            dist = cfg.scan_max_depth
+        ray = 0.0 if in_wall[i] else ground_ray(model, data, starts[i], ceilings)
+        dist = cfg.scan_max_depth if ray < 0 else min(ray - cfg.scan_ray_lift, cfg.scan_max_depth)
         heights[i] = dist
         hits[i] = (world_x[i], world_y[i], origin[2] - dist)
     return heights, hits
