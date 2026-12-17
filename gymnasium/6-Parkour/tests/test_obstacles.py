@@ -64,8 +64,10 @@ def test_the_newest_modules_stay_experimental_and_the_rest_were_introduced():
     for skill in NEW_MODULES:
         assert skill in MODULES
         assert (skill in EXPERIMENTAL_SKILLS) != (skill in DEFAULT_SKILLS)
-    assert set(EXPERIMENTAL_SKILLS) == {"trampoline", "wall_run"} and "air_vent" in INTRODUCED_SKILLS  # in training from 2026-10-18
-    # (the wall run from 2026-11-18: its poses are made, no task trains it yet)
+    assert set(EXPERIMENTAL_SKILLS) == {"trampoline", "wall_run", "wall_run_double", "vertical_ramp", "fall_pad",
+                                        "recovery_roll"} and "air_vent" in INTRODUCED_SKILLS  # in training from 2026-10-18
+    # (the wall run from 2026-11-18, trained alone in WallRun; the double wall run from 2026-11-29, in WallRunDouble;
+    # the fall pad from 2026-12-02, CatastrophicFall's alone; the recovery roll from 2026-12-04, RecoveryRoll's)
     assert "cat_leap" in DEFAULT_SKILLS  # alone in CatLeap 2026-11-12 to 11-15, in the mix by distillation
     assert "ledge" not in INTRODUCED_SKILLS and "ledge" in DEFAULT_SKILLS  # alone in Climb 2026-10-28 to 11-10, back by distillation
     assert set(INTRODUCED_SKILLS) <= set(DEFAULT_SKILLS)
@@ -1607,29 +1609,44 @@ def test_a_held_ledge_shows_the_policy_its_approach_speed_not_a_stop():
         env.close()
 
 
-def test_climb_runs_up_to_its_ledge_at_a_fixed_1_8_m_s():
-    """A run-up (2026-10-28): the ledge's factor times the 2.0 m/s base speed, with no speed
-    curriculum to step it down while every attempt fails (climb_0.0.2's fell from 0.6 to 0.5)."""
+@pytest.mark.parametrize("make, low, high", [(tasks.climb_cfg, 2.0, 5.0), (tasks.cat_leap_cfg, 3.0, 6.0),
+                                             (tasks.vertical_ramp_cfg, 4.0, 7.0)])
+def test_climb_and_cat_leap_draw_one_speed_per_module_and_each_waypoint_near_it(make, low, high):
+    """``course_speed_range`` (the user, 2026-12-13/14): one speed per module drawn from the range
+    (Climb's 2-5 m/s, CatLeap's 3-6, VerticalRamp's 4-7 from vertical_ramp_0.0.8), the start pad's and the finish's the module's too, then each
+    waypoint within 10% of it, kept in the range; so neighbouring targets stay close, the first and
+    last vary with the course, and the profile's command never asks under the range off the wall.
+    No speed curriculum to step it down while every attempt fails (climb_0.0.2's fell from 0.6 to
+    0.5). At the wall the climb still asks 0 (``LedgeActor.holds_speed``)."""
     from g1_parkour.terrain.parkour import LEDGE_TOP_WAYPOINT
 
-    cfg = tasks.climb_cfg()
-    assert not cfg.skill_speed_curriculum and cfg.base_speed == 2.0
-    assert cfg.base_speed * cfg.skill_speed_factor["ledge"] == pytest.approx(1.8)
-    assert cfg.skill_speed_cap["ledge"] >= 1.8
+    cfg = make()
+    assert not cfg.skill_speed_curriculum and cfg.course_speed_range == (low, high)
+    assert cfg.course_speed_jitter == 0.1
+    assert tasks.parkour_cfg().course_speed_range is None  # Procedural's speeds are its own
     cfg.events = type(cfg.events)(reset_noise_scale=0.0)
     cfg.terrain.curriculum = False
     env = ParkourEnv(cfg)
     try:
-        env.reset(seed=0)
-        index = int(np.flatnonzero(env.terrain.waypoint_on_top)[0])
-        jitter = cfg.speed_jitter
-        assert 1.8 * (1 - jitter) - 1e-9 <= env._waypoint_speeds[index] <= 1.8 * (1 + jitter) + 1e-9
+        firsts, lasts = [], []
+        for seed in range(40):
+            env.reset(seed=seed)
+            speeds = env._waypoint_speeds
+            assert env.terrain.modules[1:] and len(env.terrain.modules) == 2  # one module: one speed
+            assert np.all((speeds >= low) & (speeds <= high)), speeds
+            assert speeds.max() / speeds.min() <= 1.1 / 0.9 + 1e-9, speeds  # all within 10% of one speed
+            assert env.terrain.waypoint_modules[0] == 0 and env.terrain.waypoint_modules[-1] == -1
+            firsts.append(speeds[0])
+            lasts.append(speeds[-1])
+            assert np.all(env._entry_speeds >= low - 1e-9)
+        assert np.ptp(firsts) > 0.5 * (high - low) and np.ptp(lasts) > 0.5 * (high - low)
         assert not env._skill_speed  # no speed level to step down
+        index = int(np.flatnonzero(env.terrain.waypoint_on_top)[0])
         top = env._waypoints[index]
         env._target_index = index
         env.data.qpos[0] = top[0] - LEDGE_TOP_WAYPOINT - 0.5  # running in, 0.5 m out
         mujoco.mj_forward(env.model, env.data)
-        assert env.command_speed > 1.0
+        assert env.command_speed == 0.0 or env.command_speed >= low - 1e-9
     finally:
         env.close()
 
@@ -1892,26 +1909,25 @@ def climb_env(difficulty=0.0, motions=False) -> ParkourEnv:
     return ParkourEnv(cfg)
 
 
-@pytest.mark.parametrize("difficulty", [0.0, 0.15, 0.25, 0.36, 1.0])
-def test_stage_poses_rest_on_any_ledge_short_of_its_top_waypoint(difficulty):
+@pytest.mark.parametrize("height", [0.55, 0.67, 0.75, 0.838, 1.55])
+def test_stage_poses_rest_on_any_ledge_short_of_its_top_waypoint(height):
     """Each stage pose, as drawn and mirrored, rests on the ledge (nothing sunk in, nothing on the
     floor below it but the feet of the poses standing on it, at most a 5 cm step above it; legs
     may rest on the riser), inside its relaxed rules, aimed at the top waypoint and not already on
-    it. 0.15 and 0.36 are 0.67 m and 0.838 m ledges, between the heights the floor poses are made
-    for; 0.0 and 0.25 the 0.55 m and 0.75 m ones, the lowest the poses for 0.55 m and for any ledge
-    are drawn on. Crouch and takeoff stand on the floor at any height, takeoff's hands off the ledge. Only
+    it. 0.67 m and 0.838 m are between the heights the floor poses are made for; 0.55 m and 0.75 m
+    the lowest the poses for 0.55 m and for any ledge are drawn on; 1.55 m the tallest. Crouch and takeoff stand on the floor at any height, takeoff's hands off the ledge. Only
     the stages started still: a target-only one starts moving, along a recorded push."""
     from g1_parkour.climb_starts import CLIMB_STAGES, TARGET_ONLY
     from g1_parkour.terrain.actors import LedgeActor
     from g1_parkour.terrain.parkour import LEDGE_HEIGHT
 
-    env = climb_env(difficulty)
+    env = climb_env(ledge_level(height))
     try:
         for stage in [stage for stage in CLIMB_STAGES if stage not in TARGET_ONLY]:
             for seed in range(4):  # both sides
                 env.reset(seed=seed, options={"climb_stage": stage})
                 ledge = next(a for a in env._actors if isinstance(a, LedgeActor))
-                assert ledge.rise == pytest.approx(LEDGE_HEIGHT[0] + (LEDGE_HEIGHT[1] - LEDGE_HEIGHT[0]) * difficulty)
+                assert ledge.rise == pytest.approx(height)
                 assert env._on_top_target() and env._start_stage == stage
                 assert not env._standing_at_target(on_top=True)
                 assert ledge.relaxes_posture(env)
@@ -2364,6 +2380,88 @@ def test_climb_trains_stages_from_their_poses_and_only_whole_climbs_move_the_led
         env.close()
 
 
+def test_every_parkour_task_has_the_one_full_range_body():
+    """One body, defined once (the user, 2026-12-14): every parkour task, Procedural and each
+    specialist, has parkour_cfg's full-range body (Climb's from climb_0.0.22): the deepest targets
+    reach the knee's, hip's and trunk's own limits, and the arm goes straight overhead (shoulder1
+    to -130, mirrored). Only Flat and Rough, the walking tasks before parkour, keep the model's."""
+    def reach(env):
+        low = np.clip(env._default_act_pos - env._action_scale, *env._act_target_range.T)
+        return {env.model.actuator(i).name: np.degrees(low[i]) for i in range(env.model.nu)}
+
+    body = tasks.parkour_cfg()
+    assert body.joint_action_scale == {"shoulder2": 2.1, **tasks.HUMAN_RANGE_ACTION_SCALE}
+    assert body.joint_range == tasks.HUMAN_RANGE_JOINTS
+    assert body.joint_torque_scale == tasks.HUMAN_TORQUE_SCALE
+    assert body.joint_stiffness == tasks.HUMAN_JOINT_STIFFNESS
+    for name, make in tasks.TASKS.items():
+        if name in ("Flat", "Rough"):
+            continue
+        cfg = make()
+        for part in ("joint_action_scale", "joint_range", "joint_torque_scale", "joint_stiffness"):
+            assert getattr(cfg, part) == getattr(body, part), (name, part)
+    climb = ParkourEnv(tasks.parkour_cfg())
+    climb.reset(seed=0)
+    m, d = climb.model, climb.data
+    low = reach(climb)
+    for name in ("right_knee", "left_knee", "right_hip_y", "left_hip_y", "abdomen_y", "right_hip_z", "left_hip_z",
+                 "right_shoulder1"):
+        assert low[name] == pytest.approx(np.degrees(m.jnt_range[m.actuator(name).trnid[0], 0]) - (
+            0.5 * 180 / np.pi if "shoulder" in name else 0.0), abs=0.5), name
+    assert np.degrees(m.joint("right_shoulder1").range) == pytest.approx((-130, 60))
+    assert np.degrees(m.joint("left_shoulder1").range) == pytest.approx((-60, 130))
+    assert climb._taught_mirror is not None  # still left/right symmetric
+    d.qpos[:] = 0
+    d.qpos[3] = 1.0
+    for side, sign in (("right", 1), ("left", -1)):
+        d.qpos[m.joint(f"{side}_shoulder1").qposadr[0]] = np.radians(-130 * sign)
+        d.qpos[m.joint(f"{side}_shoulder2").qposadr[0]] = np.radians(25 * sign)
+    mujoco.mj_forward(m, d)
+    for side in ("right", "left"):
+        arm = d.xpos[m.body(f"{side}_lower_arm").id] - d.xpos[m.body(f"{side}_upper_arm").id]
+        assert np.degrees(np.arccos(arm[2] / np.linalg.norm(arm))) < 3.0, side  # straight up
+    # From 2026-12-14 (the user): the thigh 45 deg out to the side, the elbow straight (its deepest
+    # target still 0.5 rad past the stop), and a trunk twice as strong on springs half as stiff.
+    assert low["right_hip_x"] == pytest.approx(-47.0) and low["left_hip_x"] == pytest.approx(-47.0)
+    assert low["right_elbow"] == pytest.approx(-110.0 - np.degrees(0.5), abs=0.5)
+    for side, sign in (("right", -1), ("left", 1)):
+        d.qpos[:] = 0
+        d.qpos[3] = 1.0
+        d.qpos[m.joint(f"{side}_hip_x").qposadr[0]] = np.radians(-47)
+        d.qpos[m.joint(f"{side}_elbow").qposadr[0]] = np.radians(-110)
+        mujoco.mj_forward(m, d)
+        thigh = d.xpos[m.body(f"{side}_shin").id] - d.xpos[m.body(f"{side}_thigh").id]
+        assert sign * thigh[1] > 0, side  # outward: the right side is -y
+        assert np.degrees(np.arctan2(abs(thigh[1]), -thigh[2])) == pytest.approx(45.6, abs=0.5), side
+        upper = d.xpos[m.body(f"{side}_lower_arm").id] - d.xpos[m.body(f"{side}_upper_arm").id]
+        fore = d.geom_xpos[m.geom(f"{side}_hand").id] - d.xpos[m.body(f"{side}_lower_arm").id]
+        assert np.degrees(np.arccos(upper @ fore / np.linalg.norm(upper) / np.linalg.norm(fore))) < 1.0, side
+    nominal = np.max(np.abs(climb._ctrl_range), axis=1) * np.abs(climb._nominal["actuator_gear"][:, 0])
+    for name in ("abdomen_y", "abdomen_z", "abdomen_x"):
+        assert nominal[m.actuator(name).id] == pytest.approx(2 * 40.0, rel=0.1), name
+        assert m.jnt_stiffness[m.joint(name).id] == tasks.HUMAN_JOINT_STIFFNESS[name]
+    climb.close()
+
+
+def test_step_up_draws_cat_leap_speeds_per_module():
+    """StepUp and StepUpSpeed from step_up_0.0.7 (the user, 2026-12-14): CatLeap's 3-6 m/s, one
+    speed per module, each waypoint within 10% of it, and no speed levels."""
+    for step_up in (tasks.step_up_cfg(), tasks.step_up_speed_cfg()):
+        # CatLeap's 3-6 m/s per module, no speed levels (step_up_0.0.7, the user, 2026-12-14)
+        assert step_up.course_speed_range == tasks.CAT_LEAP_SPEED_RANGE == (3.0, 6.0)
+        assert not step_up.skill_speed_curriculum and step_up.course_speed_jitter == 0.1
+    env = ParkourEnv(tasks.step_up_speed_cfg())
+    try:
+        for seed in range(10):
+            env.reset(seed=seed)
+            speeds = env._waypoint_speeds
+            assert np.all((speeds >= 3.0) & (speeds <= 6.0)), speeds
+            assert speeds.max() / speeds.min() <= 1.1 / 0.9 + 1e-9, speeds
+        assert not env._skill_speed
+    finally:
+        env.close()
+
+
 def test_climb_is_procedural_with_one_ledge_per_course_and_shares_its_ledge_rules():
     climb, procedural = tasks.climb_cfg(), tasks.parkour_cfg()
     for seed in range(5):
@@ -2390,6 +2488,7 @@ def test_climb_is_procedural_with_one_ledge_per_course_and_shares_its_ledge_rule
         assert cfg.ledge_grip and cfg.terrain.skill_review_by_failure[0] == "ledge"
     assert climb.terrain.skill_review_by_failure == ("ledge",)
     assert procedural.terrain.skill_review_by_failure == ("ledge", "cat_leap")
+    # Climb's body is Procedural's (test_every_parkour_task_has_the_one_full_range_body), and its rules.
     assert climb.joint_action_scale == procedural.joint_action_scale
     assert climb.base_speed == procedural.base_speed == 2.0
     assert climb.terrain.skill_review_share == 0.5 and procedural.terrain.skill_review_share == 0.2
@@ -2554,19 +2653,20 @@ def test_the_poses_the_hands_grip_through_put_them_in_the_same_place(difficulty)
         env.close()
 
 
-@pytest.mark.parametrize("difficulty, target", [(0.45, 0.48), (0.95, 0.70)])
-def test_a_first_catch_pays_for_hands_spread_past_the_shoulders_to_the_jump_poses(difficulty, target):
+@pytest.mark.parametrize("height, target", [(1.0, 0.48), (1.5, 0.70)])
+def test_a_first_catch_pays_for_hands_spread_past_the_shoulders_to_the_jump_poses(height, target):
     """``ledge_grip_spread``: once, on the step both hands first grip, all of it at jump's spread
     on that ledge (wider from 1.45 m), nothing 0.3 m narrower or wider, linear between; nothing for
     a climb started past its jump pose."""
+    from g1_parkour.climb_starts import STAGE_SETS
     from g1_parkour.terrain.actors import LedgeActor
 
-    env = climb_env(difficulty)
+    env = climb_env(ledge_level(height))
     try:
         env.cfg.terrain.curriculum = False  # the course's start, run-up first, as in evaluation
         env.reset(seed=0)
         ledge = next(a for a in env._actors if isinstance(a, LedgeActor))
-        assert env._start_stage is None and ledge.rise == pytest.approx(0.55 + difficulty)
+        assert env._start_stage is None and ledge.rise == pytest.approx(height)
         hands = env._stage_points("jump", ledge)[[env.robot.climb_points.index(g) for g in env.robot.grip_geoms]]
         jump = abs(hands[0, 1] - hands[1, 1])
         assert jump == pytest.approx(target, abs=0.01)
@@ -2584,6 +2684,14 @@ def test_a_first_catch_pays_for_hands_spread_past_the_shoulders_to_the_jump_pose
         assert catch(jump - window / 2) == pytest.approx(0.5) and catch(jump + window / 2) == pytest.approx(0.5)
         assert catch(jump - window) == pytest.approx(0.0, abs=1e-9) and catch(jump + window) == pytest.approx(0.0, abs=1e-9)
         assert catch(jump - window - 0.1) == 0.0 and catch(jump + window + 0.3) == 0.0
+        # Another obstacle in play (crouch_start_0.0.2, 2026-12-02: a climb's ledge held on the way to
+        # a cat leap raised KeyError 'cat_hang' looking up the cat leap's catch in the climb's poses).
+        own = env._stage_set
+        other = STAGE_SETS["cat_leap"]
+        assert other.catch not in own.stages
+        env._stage_set, env._pose_order = other, other.path(other.run_in)
+        assert catch(jump) == 0.0
+        env._stage_set, env._pose_order = own, own.path(own.run_in)
         ledge.before_step(env)
         assert not ledge.caught_now and env._grip_spread() == 0.0  # once an episode
         env.cfg.terrain.curriculum = True
@@ -2733,7 +2841,7 @@ def test_cat_leap_starts_on_its_approach_and_focuses_there(difficulty):
             assert env._touching_terrain((drive,))
             assert abs(d.qvel[0] - env._module_speed("cat_leap")) <= noise
             assert d.qvel[2] >= TAKEOFF_RISE_MIN - noise
-            takeoff_x = d.qpos[0]
+            takeoff_x, takeoff_z = d.qpos[0], d.qpos[2] - floor
             env.reset(seed=seed, options={"climb_stage": "cat_launch"})
             ledge = next(a for a in env._actors if isinstance(a, LedgeActor))
             launch_x = env.data.qpos[0]
@@ -2743,8 +2851,11 @@ def test_cat_leap_starts_on_its_approach_and_focuses_there(difficulty):
             assert ledge.takeoff_x < d.qpos[0] < ledge.riser_x - 0.5
             assert takeoff_x - 0.1 < launch_x < d.qpos[0] + 0.1  # each start's yaw and place are jittered
             assert d.qvel[0] > 2.3 and d.qpos[2] - floor < 1.8  # 1.75 m at 2.4 m (1.62 m at 2.2 m): the reach is caught higher (2026-11-14)
-            if ledge.riser_x - ledge.takeoff_x > 2.0:  # a long gap: started at the top of a rising arc
-                assert abs(d.qvel[2]) <= noise and d.qpos[2] - floor > 1.4
+            # Started at the top of the arc where it rises (long gaps; 1.4 m up at 2.6 m/s), else
+            # halfway along it falling: at CatLeap's 3-6 m/s (from cat_leap_0.0.8) a 2.2 m gap's
+            # arc may never rise.
+            if env._approach_pose("cat_flight", ledge, None).qvel[2] == pytest.approx(0.0):
+                assert abs(d.qvel[2]) <= noise and d.qpos[2] - floor > takeoff_z
         draws = [env._climb_stages.sample(np.random.default_rng(i)) for i in range(400)]
         assert 0.7 < np.mean([s in ("cat_takeoff", "cat_launch", "cat_flight", "cat_reach") for s in draws]) < 0.9
         stages = env._climb_stages
@@ -3226,9 +3337,12 @@ def test_a_module_generic_stage_name_starts_whichever_step_the_course_has():
             env.reset(seed=seed, options={"climb_stage": "step_up"})
             seen[env.terrain.modules[1]] = env._start_stage
         assert seen == {"climb": "climb_step_up", "hurdle": "hurdle_step_up"}
-        env.set_difficulty({"climb": 1.0, "hurdle": 1.0, "speed:climb": 2.15, "speed:hurdle": 2.5})
-        env.reset(seed=0, options={"climb_stage": "step_up"})  # in stride at its speed level, not base_speed x its factor (0.6)
-        assert env.data.qvel[0] == pytest.approx(env._skill_speed[env.terrain.modules[1]])
+        env.set_difficulty({"climb": 1.0, "hurdle": 1.0})
+        # In stride at its module's drawn 3-6 m/s (course_speed_range, step_up_0.0.7), the speed its
+        # targets ask, not base_speed x its factor (0.6)
+        env.reset(seed=0, options={"climb_stage": "step_up"})
+        assert env.data.qvel[0] == pytest.approx(env._course_speeds[1])
+        assert 3.0 <= env.data.qvel[0] <= 6.0
         env.reset(seed=0, options={"climb_stage": "plant"})
         assert env._start_stage == f"{env.terrain.modules[1]}_plant"
         with pytest.raises(ValueError):

@@ -24,7 +24,7 @@ import pickle
 import numpy as np
 import torch as th
 
-from .checkpoints import match_action_scale, normalizer_path, run_config
+from .checkpoints import match_action_scale, match_last_action_inputs, normalizer_path, run_config, trained_action_range
 
 
 class Teacher:
@@ -61,6 +61,7 @@ class Teacher:
             with stats.open("rb") as handle:
                 self.normalizer = pickle.load(handle)
             self.normalizer.training = False
+            match_last_action_inputs(self.normalizer, self.rescaled, base)
         self.skills = self.trained_skills(self.checkpoint) if skills is ... else skills
         """The skills whose modules it labels; None labels every step."""
         self.weight = float(weight)
@@ -69,8 +70,9 @@ class Teacher:
         self.skip = tuple(skip)
         """Skills whose modules it never labels, whatever ``skills`` says: a retention teacher kept
         off a skill being retrained (train.py ``--retain-skip``)."""
-        self.low = np.asarray(base.action_space.low, dtype=np.float32)
-        self.high = np.asarray(base.action_space.high, dtype=np.float32)
+        self.low, self.high = trained_action_range(self.rescaled, base.action_space.low, base.action_space.high)
+        """Its labels' bounds: the action space's, narrowed for a widened action to the reach it
+        trained with (``checkpoints.trained_action_range``)."""
 
     @staticmethod
     def trained_skills(checkpoint) -> tuple[str, ...] | None:
@@ -165,6 +167,45 @@ def with_taught_action_noise(cfg, checkpoints, scale: float = TAUGHT_ACTION_NOIS
     names keep theirs. A teacher of every skill (no named skills) adds nothing."""
     taught = [skill for checkpoint in checkpoints for skill in (Teacher.trained_skills(checkpoint) or ())]
     cfg.terrain.skill_action_noise = {**dict.fromkeys(taught, scale), **cfg.terrain.skill_action_noise}
+    return cfg
+
+
+def taught_rewards(cfg, checkpoint) -> dict:
+    """The reward settings the teacher ``checkpoint`` trained with (its ``run_config.json``) that
+    differ from ``cfg.reward``'s: only terms ``RewardCfg`` still has (a renamed or retired one is
+    left out) and that the teacher's run recorded (a term newer than it keeps ``cfg``'s value), lists
+    as the tuples ``RewardCfg`` holds. Empty without a run config."""
+    from dataclasses import fields
+
+    config = run_config(checkpoint)
+    recorded = (config or {}).get("environment", {}).get("reward", {})
+    current = {f.name for f in fields(cfg.reward)}
+    overrides = {}
+    for name, value in recorded.items():
+        if name not in current or value is None:
+            continue
+        mine = getattr(cfg.reward, name)
+        value = tuple(value) if isinstance(value, list) and isinstance(mine, tuple) else value
+        if value != mine:
+            overrides[name] = value
+    return overrides
+
+
+def with_taught_rewards(cfg, checkpoints):
+    """``cfg`` paying each teacher's rewards on its skills' modules (``ParkourEnvCfg.skill_rewards``,
+    2026-12-07, the user: rewarded by the module it is on, as its teacher was): for every skill a
+    teacher ``checkpoint`` trained (``Teacher.trained_skills``), the reward settings its run differed
+    in (``taught_rewards``), under the task's own entries for that skill, which win. A teacher of
+    every skill (no named skills) adds nothing. Procedural's double wall run and vertical ramp had
+    paid none of their teachers' ``wall_plant_speed`` 40, the reward their plants were learned for."""
+    skill_rewards = dict(cfg.skill_rewards)
+    for checkpoint in checkpoints:
+        overrides = taught_rewards(cfg, checkpoint)
+        for skill in Teacher.trained_skills(checkpoint) or ():
+            merged = {**overrides, **cfg.skill_rewards.get(skill, {})}
+            if merged:
+                skill_rewards[skill] = merged
+    cfg.skill_rewards = skill_rewards
     return cfg
 
 

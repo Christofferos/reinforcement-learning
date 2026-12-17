@@ -485,3 +485,224 @@ def test_procedural_pays_the_cat_leaps_wall_push_on_leaps_alone():
         assert climb._wall_push() == 0.0 and climb._push_work() == 0.0
     finally:
         climb.close()
+
+
+def test_the_kl_stop_goes_by_the_steps_no_teacher_labels():
+    """Distillation moves the labelled steps' means on purpose, under their scaled-down noise, and
+    counted they ended every procedural_0.0.30 update after ~11 of its 320 gradient steps
+    (2026-12-07). Without ``kl_taught`` the stop goes by the other steps; a minibatch all labelled
+    keeps its whole mean, and ``kl_taught`` restores the old rule."""
+    import torch as th
+
+    from g1_parkour.symmetric_ppo import SymmetricPPO
+
+    ppo = SymmetricPPO.__new__(SymmetricPPO)
+    row_kl = th.tensor([0.2, 0.0, 0.4, 0.02])
+    taught = th.tensor([True, False, True, False])
+    ppo.kl_taught = False
+    assert ppo._stop_kl(row_kl, taught) == pytest.approx(0.01)
+    assert ppo._stop_kl(row_kl, th.ones(4, dtype=th.bool)) == pytest.approx(0.155)
+    assert ppo._stop_kl(row_kl, None) == pytest.approx(0.155)
+    ppo.kl_taught = True
+    assert ppo._stop_kl(row_kl, taught) == pytest.approx(0.155)
+
+
+def test_the_distill_phase_trains_the_labels_after_ppo(tmp_path):
+    """``distill_epochs`` passes over each rollout on the distillation losses alone, after PPO's
+    update and outside its KL stop (2026-12-07): from the same start, one update brings the student
+    much nearer its teacher's labels than PPO's steps alone, and logs the phase's steps and loss."""
+    from g1_parkour.distill import Teacher
+    from g1_parkour.symmetric_ppo import SymmetricPPO
+
+    env = _flat_vec_env()
+    checkpoint = _save_teacher(_ppo(SymmetricPPO, env), env, tmp_path / "specialist", bias=0.5)
+    env.close()
+    closer, logged = {}, {}
+    for epochs in (0, 3):  # each its own fresh environment: one rollout, one update
+        env = _flat_vec_env()
+        try:
+            student = _ppo(SymmetricPPO, env, teacher=Teacher(checkpoint, env), distill_coef=10.0,
+                           learning_rate=1e-3, target_kl=1e-4, distill_epochs=epochs)
+            untrained = copy.deepcopy(student.policy)
+            student.learn(64)
+            buffer = student.rollout_buffer
+            closer[epochs] = _label_distance(student.policy, buffer) / _label_distance(untrained, buffer)
+            logged[epochs] = dict(student.logger.name_to_value)
+        finally:
+            env.close()
+    assert closer[3] < 0.6 and closer[3] < closer[0] - 0.3  # 0.34 vs 0.92
+    assert logged[3]["train/distill_phase_steps"] == 3 * 2  # 64 steps / 32 per minibatch, 3 passes
+    assert logged[3]["train/distill_phase_loss"] > 0.0 and "train/distill_phase_steps" not in logged[0]
+    with pytest.raises(ValueError):
+        SymmetricPPO("MlpPolicy", _flat_vec_env(), distill_epochs=-1)
+
+
+def test_each_teachers_rewards_are_paid_on_its_own_modules(tmp_path):
+    """``with_taught_rewards`` (2026-12-07): every skill a teacher trained is paid the reward
+    settings its run had where they differ from the task's (terms the code still has, lists as the
+    tuples ``RewardCfg`` holds); a task's own ``skill_rewards`` entry wins, and a teacher of every
+    skill adds nothing."""
+    from dataclasses import asdict
+
+    from g1_parkour.distill import taught_rewards, with_taught_rewards
+
+    def teacher(name, reward, skills):
+        directory = tmp_path / name
+        directory.mkdir()
+        params = {"skills": list(skills)} if skills else {}
+        (directory / "run_config.json").write_text(json.dumps(
+            {"arguments": {}, "environment": {"terrain": {"params": params}, "reward": reward}}))
+        return directory / "final.zip"
+
+    cfg = tasks.TASKS["Procedural"]()
+    recorded = {**asdict(cfg.reward), "wall_plant_speed": 40.0, "wall_plant_speed_range": [3.5, 4.5],
+                "stage_pose": 30.0, "a_retired_term": 5.0, "touchdown_reach": None}
+    ramp = teacher("ramp", recorded, ("vertical_ramp",))
+    assert taught_rewards(cfg, ramp) == {"wall_plant_speed": 40.0, "wall_plant_speed_range": (3.5, 4.5), "stage_pose": 30.0}
+    everything = teacher("all", {**asdict(cfg.reward), "stage_pose": 99.0}, None)
+    cfg.skill_rewards = {"vertical_ramp": {"stage_pose": 12.0}}
+    cfg = with_taught_rewards(cfg, [ramp, everything])
+    assert cfg.skill_rewards == {"vertical_ramp": {"wall_plant_speed": 40.0, "wall_plant_speed_range": (3.5, 4.5),
+                                                   "stage_pose": 12.0}}  # the task's entry wins
+
+
+def test_the_reward_settings_follow_the_module_the_robot_is_on():
+    """``ParkourEnvCfg.skill_rewards``: on a module of that skill (the active waypoint's) the reward
+    settings are ``cfg.reward`` with the skill's overrides, elsewhere ``cfg.reward`` itself."""
+    cfg = tasks.parkour_cfg()
+    cfg.terrain.params = {**cfg.terrain.params, "skills": ("hurdle",), "num_modules": 1, "num_modules_growth": 0}
+    cfg.events.climb_stage_share = 0.0
+    cfg.skill_rewards = {"hurdle": {"feet_clearance": 7.0, "feet_clearance_window": [0.1, 0.2]}}
+    env = ParkourEnv(cfg)
+    try:
+        env.reset(seed=0)
+        assert env._module_skill() == "" and env.reward_cfg is env.cfg.reward  # the start pad
+        for env._target_index in range(len(env._waypoints)):  # the hurdle's first waypoint
+            if env._module_skill() == "hurdle":
+                break
+        env.step(np.zeros(env.action_space.shape))
+        assert env.reward_cfg.feet_clearance == 7.0 and env.reward_cfg.feet_clearance_window == (0.1, 0.2)
+        assert env.cfg.reward.feet_clearance == 0.5 and env.reward_cfg.progress == env.cfg.reward.progress
+        env._target_index = len(env._waypoints) - 1  # the finish
+        env._update_reward_cfg()
+        assert env.reward_cfg is env.cfg.reward
+    finally:
+        env.close()
+
+
+def test_the_teacher_drives_fresh_attempts_at_its_modules_and_hands_back():
+    """``teacher_drive`` (DAgger's mixing, 2026-12-07): an attempt at a taught module, entered afresh, is
+    driven at the current share; a driven one hands back at ``teacher_handover`` and stays the
+    policy's for the rest of the attempt; untaught steps are never driven; the share falls to 0."""
+    from g1_parkour.symmetric_ppo import SymmetricPPO
+
+    ppo = SymmetricPPO.__new__(SymmetricPPO)
+    ppo.teacher, ppo.seed, ppo.num_timesteps = object(), 0, 1000
+    ppo.teacher_drive, ppo.teacher_drive_steps, ppo.teacher_handover = 1.0, 100, 0.0
+    ppo._module_skills = ["ledge", "run", "ledge"]
+    labels = {"teacher_weight": np.array([3.0, 0.0, 3.0], dtype=np.float32)}
+    none = np.zeros(3, dtype=bool)
+    assert ppo._drive(labels, none).tolist() == [True, False, True]
+    ppo.teacher_handover = 1.0
+    assert ppo._drive(labels, none).tolist() == [False, False, False]  # handed back
+    ppo.teacher_handover = 0.0
+    assert ppo._drive(labels, none).tolist() == [False, False, False]  # the same attempt stays the policy's
+    assert ppo._drive(labels, np.array([True, False, False])).tolist() == [True, False, False]  # a new episode
+    ppo.num_timesteps = 1050
+    assert ppo.drive_share() == pytest.approx(0.5)
+    ppo.num_timesteps = 5000
+    assert ppo.drive_share() == 0.0
+
+
+def test_a_held_drive_hands_back_after_its_point_and_moves_the_point_earlier_as_hand_backs_pass():
+    """``teacher_drive_held`` (the user, 2026-12-17): an attempt at a module with hand-back points is
+    driven at the held share whatever ``drive_share`` is, hands back within ``DRIVE_HANDBACK_STEPS`` of
+    passing its point (``info["drive_points"]``), not at ``teacher_handover``; the module's outcome
+    (``info["modules_recorded"]``) moves the point a step earlier after a window passing at
+    ``DRIVE_PROMOTE``, later under ``DRIVE_DEMOTE``; before the first point the module is not driven.
+    The points are saved and restored by name."""
+    from g1_parkour.env import DRIVE_POINTS
+    from g1_parkour.symmetric_ppo import SymmetricPPO
+
+    ppo = SymmetricPPO.__new__(SymmetricPPO)
+    ppo.teacher, ppo.seed, ppo.num_timesteps = object(), 0, 1000
+    ppo.teacher_drive, ppo.teacher_drive_steps, ppo.teacher_handover = 0.0, 100, 1.0
+    ppo.teacher_drive_held, ppo.teacher_drive_points = 1.0, dict(DRIVE_POINTS)
+    assert ppo.drive_handback_points() == {"ledge": "knee_on_top", "wall_run_double": "wall_b", "recovery_roll": "rolled"}
+    ppo._module_skills = ["ledge", "cat_leap"]
+    labels = {"teacher_weight": np.array([6.0, 6.0], dtype=np.float32)}
+    none = np.zeros(2, dtype=bool)
+    assert ppo._drive(labels, none).tolist() == [True, False]  # held share 1; the cat leap's share 0
+    ppo._drive_points_now = [("catch",), ()]
+    for _ in range(5):  # handover 1.0 is not the held module's: it waits for its point
+        assert ppo._drive(labels, none).tolist() == [True, False]
+    ppo._drive_points_now = [("catch", "knee_on_top"), ()]
+    steps = 0
+    while ppo._drive(labels, none)[0]:
+        steps += 1
+    assert steps <= SymmetricPPO.DRIVE_HANDBACK_STEPS
+    assert ppo._handback_pending[0] == ("ledge", 1)
+    ppo._handback_outcomes([{"modules_recorded": [("ledge", True)]}, {}], [False, False])
+    assert ppo._handback_pending[0] is None and ppo._handback_results["ledge"] == [True]
+    for _ in range(SymmetricPPO.DRIVE_WINDOW - 1):
+        ppo._record_handback("ledge", 1, True)
+    assert ppo.drive_handback_points()["ledge"] == "catch" and ppo._handback_results["ledge"] == []
+    ppo._record_handback("ledge", 1, False)  # a hand-back at the old point says nothing of the new
+    assert ppo._handback_results["ledge"] == []
+    for _ in range(SymmetricPPO.DRIVE_WINDOW):
+        ppo._record_handback("ledge", 0, False)
+    assert ppo.drive_handback_points()["ledge"] == "knee_on_top"  # back later under DRIVE_DEMOTE
+    assert ppo.set_drive_handback_points({"ledge": "none", "gone": "x", "wall_run_double": "wall_a"}) == {
+        "ledge": "none", "wall_run_double": "wall_a"}
+    assert ppo._drive(labels, np.ones(2, dtype=bool)).tolist() == [False, False]  # none: the policy's alone
+
+
+def test_the_drive_share_holds_then_falls_and_wall_plants_are_counted_by_hand():
+    """``teacher_drive_hold`` keeps the share at its full value for that many steps before the linear
+    fall (procedural_0.0.33); ``info["wall_plant"]`` steps are counted under the teacher's hand and
+    the student's own, logged with the update."""
+    from g1_parkour.symmetric_ppo import SymmetricPPO
+
+    env = _flat_vec_env()
+    try:
+        ppo = _ppo(SymmetricPPO, env)
+        ppo.teacher_drive, ppo.teacher_drive_steps, ppo.teacher_drive_hold = 0.5, 100, 50
+        ppo._drive_from, ppo.num_timesteps = 0, 0
+        assert ppo.drive_share() == 0.5
+        ppo.num_timesteps = 50
+        assert ppo.drive_share() == 0.5
+        ppo.num_timesteps = 100
+        assert ppo.drive_share() == pytest.approx(0.25)
+        ppo.num_timesteps = 150
+        assert ppo.drive_share() == 0.0
+        with pytest.raises(ValueError):
+            SymmetricPPO("MlpPolicy", env, teacher_drive_hold=-1)
+    finally:
+        env.close()
+
+
+def test_driven_steps_take_the_teachers_actions_and_stay_out_of_ppos_loss(tmp_path):
+    """A rollout the teacher drives throughout (share 1, no handover) holds its action means as the
+    actions, every step flagged ``driven``; PPO's policy loss then has no step of its own (0) while the
+    labels still pull the policy toward the teacher."""
+    from g1_parkour.distill import Teacher
+    from g1_parkour.symmetric_ppo import SymmetricPPO
+
+    env = _flat_vec_env()
+    try:
+        checkpoint = _save_teacher(_ppo(SymmetricPPO, env), env, tmp_path / "specialist", bias=0.5)
+        teacher = Teacher(checkpoint, env)
+        student = _ppo(SymmetricPPO, env, teacher=teacher, distill_coef=10.0, learning_rate=1e-3,
+                       teacher_drive=1.0, teacher_handover=0.0)
+        untrained = copy.deepcopy(student.policy)
+        student.learn(64)
+        buffer = student.rollout_buffer
+        assert np.all(buffer.driven == 1.0)
+        assert np.allclose(buffer.actions.reshape(-1, buffer.action_dim), buffer.teacher_actions.reshape(-1, buffer.action_dim))
+        logged = student.logger.name_to_value
+        assert logged["train/policy_gradient_loss"] == 0.0 and logged["train/teacher_driven_steps"] == 1.0
+        assert _label_distance(student.policy, buffer) < _label_distance(untrained, buffer)
+        with pytest.raises(ValueError):
+            SymmetricPPO("MlpPolicy", env, teacher_drive=1.5)
+    finally:
+        env.close()

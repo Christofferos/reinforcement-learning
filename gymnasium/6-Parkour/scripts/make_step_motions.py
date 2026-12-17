@@ -43,18 +43,19 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from g1_parkour import tasks  # noqa: E402
-from g1_parkour.climb_starts import STAGE_SETS  # noqa: E402
+from g1_parkour.climb_starts import ROLL_RUN_SPEED, STAGE_SETS  # noqa: E402
 from g1_parkour.step_motions import STEP_MOTION_ACTIONS, STEP_MOTIONS  # noqa: E402
-from g1_parkour.terrain.actors import StepActor  # noqa: E402
+from g1_parkour.terrain.actors import GetUpActor, RollActor, StepActor  # noqa: E402
 
 MOVES = {"hurdle_plant": ("hurdle", "hurdle_step_down", 1.2), "wall_run_up": ("wall_run", "wall_takeoff", 1.0),
-         "wall_last_stride": ("wall_run", "wall_plant", 0.8)}
+         "wall_last_stride": ("wall_run", "wall_plant", 0.8), "roll_sit": ("recovery_roll", "roll_stand", 2.0)}
 """Each move's start stage: (its module, the last stage it is scored up to, seconds). climb_plant's
 move went from 2026-11-17 (step_up_0.0.4 passed 0% of its starts): recorded from the old plant pose
 to climb_drive, half its states were past the hover and step-up poses added since, the last moving
@@ -64,7 +65,7 @@ user): its push off the floor onto the wall, recorded to the plant, its starts a
 the pose ladder toward the take-off (``climb_starts.WALL_RUN``), whose middle rungs could not jump
 high enough to plant (``ParkourEnv.WALL_ROOT_OVER``); wall_run_0.0.13 passed the 0.8 rung 14/16 and
 the 0.2 and 0 rungs 0/16 after 5 h on them, lifting the planted foot without pushing."""
-SPEED = {"climb": 1.5, "hurdle": 2.0, "wall_run": 3.0}
+SPEED = {"climb": 1.5, "hurdle": 2.0, "wall_run": 3.0, "recovery_roll": ROLL_RUN_SPEED}
 """m/s the module asks while searching: about the middle of its speed levels (climb 1.0-2.3, hurdle
 1.5-2.7 in step_up_0.0.1); the wall run's first level, where its course starts."""
 DIFFICULTY = {"wall_run": 0.0}
@@ -114,7 +115,14 @@ def planting(env) -> float:
     last state, its plant. Its first
     version scored the body's distance from the plant pose instead of the foot's from the face: all
     eight seeds closed in on the pose, hands and all, and none touched the wall past the edge, the
-    root peaking at 1.34 m before it (2026-11-23)."""
+    root peaking at 1.34 m before it (2026-11-23).
+
+    Searched out of the run-up's own touchdown (2026-11-25), the push planted 0.18 m before the pit at
+    its jump's top, moving away from the face at 0.86 m/s; replayed open-loop past the plant, the body
+    bounced 1.5 m out into the pit. Also asking the plant to be past the edge (or within 0.2 m of it),
+    not falling, under 0.5 m/s away and over 2 m/s along, four refinements (60 iterations, 7 seeds
+    each) peaked the root 4 cm under the bar and none planted; the first push is kept, taught only
+    to 3 steps before its plant (``TAUGHT_UNTIL``), the plant left to the policy."""
     actor = next(a for a in env._actors if isinstance(a, StepActor))
     wall = int(np.flatnonzero(env.terrain.waypoint_on_wall)[0])
     platform = float(env._waypoints[wall - 1, 2])
@@ -122,33 +130,14 @@ def planting(env) -> float:
     speed = max(0.0, 1.0 - float(env.data.qvel[0]) / TAKEOFF_ON)
     if env._target_index > wall:  # counted: on the face still, high enough over the bar to count once started there
         on = env._foot_on_wall()
-        carry = plant_carry(env, actor)
-        return 0.0 if root <= 0.0 and on and carry <= 0.0 else root / PLANT_UNIT + speed + carry + (0.0 if on else PLANT_UNCOUNTED)
+        return 0.0 if root <= 0.0 and on else root / PLANT_UNIT + speed + (0.0 if on else PLANT_UNCOUNTED)
     foot = min(max(0.0, actor.y - float(np.max(env.data.geom_xpos[list(geoms)][:, 1])) - PLANT_FOOT_GAP)
                + max(0.0, platform + env.WALL_FOOT_OVER - float(np.min(env.data.geom_xpos[list(geoms)][:, 2])))
                + max(0.0, actor.riser_x - float(np.max(env.data.geom_xpos[list(geoms)][:, 0])))
                for geoms in env._foot_geom_ids)
-    return PLANT_UNCOUNTED + (foot + root) / PLANT_UNIT + speed + plant_carry(env, actor)
+    return PLANT_UNCOUNTED + (foot + root) / PLANT_UNIT + speed
 
 
-def plant_carry(env, actor) -> float:
-    """How far short of carrying on along the wall a plant now would be, 0 once the root is within
-    ``PLANT_BEFORE`` of the pit's start or past it, not yet falling, moving away from the face under ``PLANT_AWAY`` and along the run at
-    ``PLANT_ON`` or more: each shortfall in ``PLANT_SPEED_UNIT``s (m/s) or ``PLANT_UNIT``s (m). The
-    push recorded out of the run-up's own touchdown (2026-11-25) planted with a foot on the face 0.18 m
-    before the pit, at its jump's top, moving away from the face at 0.86 m/s: the plant counted and
-    the body bounced 1.5 m out into the pit every time. The keyframe's push, which wall_run_0.0.17
-    ran on along the wall from, was past the edge three steps before its plant, rising at 0.75 m/s,
-    0.47 m/s away and 2.65 m/s along. Required past the edge, the touchdown's push peaked the root
-    4 cm under the plant's bar there: it may plant as far before it as the first push did."""
-    vx, vy, vz = (float(v) for v in env.data.qvel[:3])
-    return (max(0.0, actor.riser_x - PLANT_BEFORE - float(env.root_pos[0])) / PLANT_UNIT + max(0.0, -vz) / PLANT_SPEED_UNIT
-            + max(0.0, -vy - PLANT_AWAY) / PLANT_SPEED_UNIT + max(0.0, PLANT_ON - vx) / PLANT_SPEED_UNIT)
-
-
-PLANT_BEFORE, PLANT_AWAY, PLANT_ON, PLANT_SPEED_UNIT = 0.2, 0.5, 2.0, 0.25
-"""Metres before the pit's start the root may plant at most, m/s away from the wall it may move at
-most and along the run at least (``plant_carry``), and the m/s of a shortfall that count one unit."""
 PLANT_UNCOUNTED = 0.5
 """``planting``'s shortfall while the wall's waypoint has not counted, however close the rest."""
 PLANT_ROOT_MARGIN = 0.03
@@ -170,7 +159,50 @@ and low, not swung up toward the wall, the arms 60-110 deg off, and wall_run_0.0
 states; from the pose, that foot already reaching for the wall, it passed 7 of 8."""
 
 
-GATES = {"wall_run_up": ("wall_takeoff", taking_off, False), "wall_last_stride": ("wall_plant", planting, False)}
+def standing_up(env) -> float:
+    """How far short of standing up facing on down the course the body is now, 0 once it stands
+    (``GetUpActor.standing_on``: the torso high and upright, nothing but the feet down) and faces
+    within 45 deg of the course (``RollActor.facing``): the torso's height short of the stand's in
+    ``STAND_UNIT``s, its tilt short of upright (the up axis's height), one for each part but the
+    feet on the terrain, and one turned away. The roll's get-up from the seat (2026-12-10, the user:
+    from the butt to standing without turning around); recovery_roll_0.0.10 lay on its side and got
+    up over its hands and knees."""
+    actor = next(a for a in env._actors if isinstance(a, RollActor))
+    height = GetUpActor.STAND_HEIGHT * env.cfg.nominal_base_height - (float(env.root_pos[2]) - actor.top_z)
+    upright = GetUpActor.STAND_UPRIGHT - float(env.data.xmat[env._root_body_id, 8])
+    down = sum(1 for g in env._non_foot_geom_ids if env._touching_terrain((g,)))
+    return max(0.0, height) / STAND_UNIT + max(0.0, upright) + down + (0.0 if actor.facing(env) else 1.0)
+
+
+STAND_UNIT = 0.1
+"""Metres of the torso's height short of standing that count one unit in ``standing_up``."""
+
+
+def pushing_up(env) -> float:
+    """``standing_up``'s shortfall, plus one for each hand (``HAND_GEOMS``) that has not yet pushed on
+    the floor behind the hips since the move began: the roll's get-up from the seat by pressing both
+    hands into the ground behind the body for the momentum onto the feet (the user, 2026-12-11).
+    recovery_roll_0.0.11 turned face down from the seat and pushed up; the first recording (no hands,
+    from the clip's 1.5 m/s seat) rocked up on the roll's momentum, which the policy's own seats,
+    0.5-1.9 m/s, often lack."""
+    if env._step_count <= 1:
+        env._seat_hands = set()
+    for name in HAND_GEOMS:
+        geom = env.model.geom(name).id
+        if env._touching_terrain((geom,)) and float(env.data.geom_xpos[geom][0]) < float(env.data.qpos[0]):
+            env._seat_hands.add(name)
+    return standing_up(env) + len(HAND_GEOMS) - len(env._seat_hands)
+
+
+HAND_GEOMS = ("right_hand", "left_hand")
+START_SPEED = {"roll_sit": 0.5}
+"""A move's start velocity as a share of its pose's (root and joints), 1 unless named: the roll's
+seat at half the clip's 1.5 m/s and 2.5 rad/s, where recovery_roll_0.0.11's own seats came at
+0.5-1.9 m/s (2026-12-11)."""
+
+
+GATES = {"wall_run_up": ("wall_takeoff", taking_off, False), "wall_last_stride": ("wall_plant", planting, False),
+         "roll_sit": ("roll_stand", pushing_up, False)}
 RETIRED = ("wall_run_up",)
 """Moves made only when named (``--moves``), not by default: the wall run's run-up, retired from
 training 2026-11-21 (0/56 after wall_run_0.0.6; the take-off's speed ladder replaced it, see
@@ -187,8 +219,9 @@ the move hands over where the policy already succeeds, and its starts work back 
 its check holds, a move has reached the gated stage, whatever its pose score: the last stride's
 plant counts by the wall's waypoint, as training's does, with the body still swinging into the
 plant pose."""
-STAGE_SET = {"climb": "step_climb", "hurdle": "step_hurdle", "wall_run": "wall_run"}
-TASK = {"climb": tasks.step_up_cfg, "hurdle": tasks.step_up_cfg, "wall_run": tasks.wall_run_cfg}
+STAGE_SET = {"climb": "step_climb", "hurdle": "step_hurdle", "wall_run": "wall_run", "recovery_roll": "recovery_roll"}
+TASK = {"climb": tasks.step_up_cfg, "hurdle": tasks.step_up_cfg, "wall_run": tasks.wall_run_cfg,
+        "recovery_roll": tasks.recovery_roll_cfg}
 GROUPS = ("abdomen_y", "abdomen_x", "right_hip_y", "left_hip_y", "right_hip_x", "left_hip_x",
           "right_knee", "left_knee", "right_shoulder1", "right_shoulder2", "right_elbow",
           "left_shoulder1", "left_shoulder2", "left_elbow")
@@ -196,7 +229,12 @@ UPRIGHT = 0.82
 """The torso's up axis must keep at least this vertical share (within ~35 deg of upright), or nothing
 counts from there: the first hurdle search dived over the wall head first, its torso level, and the
 pose score, on hands, knees, feet and hips, paid it as the step down."""
-PHASES = {"wall_run_up": 6, "wall_last_stride": 5}
+UNCHECKED_UPRIGHT = ("roll_sit",)
+"""Moves the ``UPRIGHT`` rule leaves alone: the roll's get-up starts from the seat, the trunk leaning
+back and turning forward (``standing_up`` checks its end)."""
+PHASES = {"wall_run_up": 6, "wall_last_stride": 5, "roll_sit": 5}
+MIRRORED_WALL = ("wall_run",)
+"""Modules whose poses are never mirrored (the wall run's, on its left wall): any start there."""
 """Action phases a move's search sets, 4 unless named: the wall run's run-up covers two strides, the
 take-off and the flight onto the wall; its last stride the push, the take-off and the flight."""
 GATE_SHAPE = 0.2
@@ -210,8 +248,10 @@ off it on the first step and the plant never counted (0/12 for wall_run_0.0.13);
 it, in the air, 0.0.13 planted 8/12 and reached the goal 5/12."""
 SPREAD = 0.4
 EVERY = 4
-EVERY_MOVE = {"wall_last_stride": 2}
-"""Steps between a move's recorded states where not ``EVERY``: the last stride's push (2026-11-23).
+EVERY_MOVE = {"wall_last_stride": 2, "roll_sit": 1}
+"""Steps between a move's recorded states where not ``EVERY``: the roll's get-up every step, the
+reference clip's tail from the seat (``ParkourEnv._clip``), tracked step by step; the last stride's
+push (2026-11-23).
 Its planted foot hops at steps 8-9 and stomps, 0.7-1.8 cm into the floor through the push (steps
 10-14); every 4th step left step 7, before the hop, next to step 15, lifting off at 1.4 m/s up.
 Every 2nd keeps step 9, just before the stomp, and steps 11 and 13 in it, started from since
@@ -257,14 +297,14 @@ def search_env(skill: str, render: bool = False):
 
 
 def start(env, stage: str) -> int:
-    """Reset ``env`` to ``stage``'s pose as made, the right leg leading (unmirrored): the seed. A
+    """Reset ``env`` to ``stage``'s pose as made, unmirrored (its joints the pose's own): the seed. A
     wall run's poses are never mirrored on its left wall: any start there."""
-    hip = lambda side: env.data.qpos[env.model.jnt_qposadr[env.model.joint(f"{side}_hip_y").id]]  # noqa: E731
-    walled = MOVES[stage][0] == "wall_run"
+    walled = MOVES[stage][0] in MIRRORED_WALL
     for seed in range(64):
         env.reset(seed=seed, options={"climb_stage": stage})
-        # flexion is negative: the right knee is up
-        if env._start_stage == stage and (walled or hip("right") < hip("left")):
+        actor = next(a for a in env._actors if isinstance(a, StepActor))
+        made = env._stage_sets[actor.stage_set].pose(stage, actor.rise).qpos[4:]
+        if env._start_stage == stage and (walled or np.allclose(env.data.qpos[env._robot_qpos_adr], made, atol=1e-6)):
             return seed
     raise RuntimeError(f"no unmirrored start from {stage}")
 
@@ -313,6 +353,10 @@ def rollout(env, seed: int, stage: str, theta: np.ndarray, record: bool = False,
     counts from the first leg on the step's face."""
     _, until, seconds = MOVES[stage]
     env.reset(seed=seed, options={"climb_stage": stage})
+    if stage in START_SPEED:  # a slower start than the pose's (START_SPEED)
+        env.data.qvel[0:6] *= START_SPEED[stage]
+        env.data.qvel[env._robot_dof_adr] *= START_SPEED[stage]
+        mujoco.mj_forward(env.model, env.data)
     env._default_act_pos = env.data.qpos[env._act_qpos_adr].copy()  # action 0 holds the start pose
     step_actor = next(a for a in env._actors if isinstance(a, StepActor))
     origin = np.array([step_actor.riser_x, step_actor.y, step_actor.top_z])
@@ -328,7 +372,7 @@ def rollout(env, seed: int, stage: str, theta: np.ndarray, record: bool = False,
             frames.append(view(env))
         if env._step_face_hits:
             break  # a stumble: the step is not clean from here
-        if env.data.xmat[env._root_body_id].reshape(3, 3)[2, 2] < UPRIGHT:
+        if stage not in UNCHECKED_UPRIGHT and env.data.xmat[env._root_body_id].reshape(3, 3)[2, 2] < UPRIGHT:
             break  # pitched over: a dive, not a step
         if record:
             d = env.data

@@ -15,6 +15,7 @@ from typing import Callable
 
 from gymnasium.envs.registration import register, registry
 
+from .climb_starts import ROLL_RUN_SPEED
 from .env_cfg import ParkourEnvCfg, TerrainCfg
 from .mdp import EventCfg, ObservationCfg, RewardCfg, TerminationCfg
 from .terrain.parkour import DEFAULT_SKILLS
@@ -165,6 +166,46 @@ def rough_cfg() -> ParkourEnvCfg:
         debug_scan_markers=True,
     )
     return cfg
+
+
+HUMAN_RANGE_ACTION_SCALE = {"knee": 2.3, "hip_y": 1.6, "abdomen_y": 1.31, "hip_z": 1.05, "shoulder1": 2.8,
+                            "elbow": 2.42}
+"""The one body every parkour task uses (the user, 2026-12-14: one body, defined once; Climb's
+from climb_0.0.22, CatLeap's from cat_leap_0.0.7, StepUp's from step_up_0.0.6, the rest's from
+their next run). Joint action scales whose deepest targets reach the joints' own limits (the
+user, 2026-12-13: full ranges, as a human's): knee 160 deg of bend (default 30 + 2.3 rad), hip flexion 110 (18.5 +
+1.6), trunk flexion 75 (1.31), where the old 1.4 / 1.3 / 1.0 stopped at 110, 93 and 57; the
+hip's outward rotation 60 (1.05, from 57); and shoulder1 out to its widened stop plus
+``target_beyond_limit`` (-130 - 29 deg, 2.8 rad from 0). The other ends are inside reach
+already. RecoveryRoll's own (knee 2.2, hip_y 1.6, abdomen_y 1.1, for the tuck) and Run's knee 2.0
+are folded in: every reach of theirs is inside this one. A checkpoint trained at the old scales is
+rescaled on load (``checkpoints.match_action_scale``). The elbow's 2.42 (from 2026-12-14, with its
+range to straight): its deepest target 0.5 rad past the straight arm's stop (-110 deg), as 2.1 was
+past the old -90, so a press still locks the arm with the same push."""
+
+HUMAN_RANGE_JOINTS = {
+    "right_shoulder1": (-130.0, 60.0), "left_shoulder1": (-60.0, 130.0),
+    "right_hip_x": (-47.0, 5.0), "left_hip_x": (-47.0, 5.0),
+    "right_elbow": (-110.0, 50.0), "left_elbow": (-110.0, 50.0),
+}
+"""Joint ranges of the one body (``ParkourEnvCfg.joint_range``), measured on the bodies
+(results/body_limits). Shoulder1 for a straight-overhead arm (the model XML's stops at -85,
+mirrored on the left): the upper arm then rises 179 deg from hanging, 180 forward and 180 sideways,
+where it stopped at ~140 (2026-12-13); straight up is shoulder1 -130 with shoulder2 25. From
+2026-12-14 (the user): the thigh out to the side 45.6 deg (hip_x -47, from -25's 23.6: straddling
+a hurdle, wide landings), and the elbow straight (-110: 0.5 deg bent, from -90's 19.5: a locked
+arm for a press or a push-up). Adduction stays the model's 6 deg."""
+
+HUMAN_TORQUE_SCALE = {"abdomen_y": 2.0, "abdomen_z": 2.0, "abdomen_x": 2.0}
+"""The trunk's torque ceilings over the robot's (``ParkourEnvCfg.joint_torque_scale``, on top of
+``robots.HUMANOID.torque_ceiling_scale``; the user, 2026-12-14): 40-43 Nm, ~1 Nm/kg, to 80-86,
+~2 Nm/kg, a human's trunk flexion (extension ~3-4). Set after the gains, like the legs' and arms':
+the trunk is as stiff as before and pushes harder past its old ceiling."""
+
+HUMAN_JOINT_STIFFNESS = {"abdomen_y": 5.0, "abdomen_z": 10.0, "abdomen_x": 5.0}
+"""The trunk's passive springs toward upright, Nm/rad (``ParkourEnvCfg.joint_stiffness``), halved
+from the model XML's 10 / 20 / 10 (the user, 2026-12-14): at full flexion 6.5 Nm, 8% of the
+stronger trunk, where 13 Nm took a third of the old one."""
 
 
 def parkour_cfg() -> ParkourEnvCfg:
@@ -393,7 +434,14 @@ def parkour_cfg() -> ParkourEnvCfg:
         # straighten and lock the elbow (robots.HUMANOID.target_beyond_limit). At 1.0 the
         # straightest elbow it could command was 54 deg bent. A checkpoint trained at another
         # scale is rescaled on load (checkpoints.match_action_scale): unclipped targets unchanged.
-        joint_action_scale={"hip_y": 1.3, "knee": 1.4, "shoulder1": 2.1, "shoulder2": 2.1, "elbow": 2.1},
+        # Until 2026-12-14 the knee stayed 1.4 (deepest target 110 deg bent) and the hip 1.3. Then
+        # (the user) every task on the one full-range body, HUMAN_RANGE_ACTION_SCALE and
+        # HUMAN_RANGE_JOINTS, each retrained on it. Widened for an hour on 2026-12-03, a rescaled
+        # VerticalRamp, untrained, fell at the curve's foot (37-40/40 as trained, 23-32/40).
+        joint_action_scale={"shoulder2": 2.1, "elbow": 2.1, **HUMAN_RANGE_ACTION_SCALE},
+        joint_range=dict(HUMAN_RANGE_JOINTS),
+        joint_torque_scale=dict(HUMAN_TORQUE_SCALE),
+        joint_stiffness=dict(HUMAN_JOINT_STIFFNESS),
         # Rough's commands. (0.5, 2.0) plus a 1.0 difficulty shift asked for up to 3 m/s, far
         # beyond the ~1 m/s the walker reaches, which taught rough_0.0.1 to ignore the command.
         # Procedural's speed commands v1. (0.75, 1.5)
@@ -449,6 +497,214 @@ def parkour_cfg() -> ParkourEnvCfg:
         debug_scan_markers=True,
     )
     return cat_leap_rules(ledge_rules(cfg))
+
+
+GET_UP_EXEMPT_SKILLS = (
+    "tunnel", "air_vent",  # under a roof: crouched or crawling on purpose, and no room to stand
+    "beam", "stepping_stones", "spinning_barrel", "ball_balance",  # footholds over a pit: down is off them
+)
+"""Procedural's modules where a fall still ends the episode (``TerminationCfg.get_up_exempt_skills``),
+over the roofs, climbs and pits ``ParkourEnv._may_get_up`` finds by itself. Not the climb module
+(2026-12-03, the user): a step up onto a block at most knee high (``mod_climb``), no hands and no
+relaxed posture (its ``StepActor`` has no rules), so a fall there, at its foot or on its top, is
+one to get up from. Nor, from 2026-12-14 (the user: the get-up on most modules), the ledge, cat leap,
+vertical ramp and wall runs: their run-ups and landings are floors to get up on, and the rules that
+remain end a fall on the climb itself (``_climbing``, an actor's ``mantling`` or ``relaxes_posture``)
+and one into their pits (``get_up_pit_depth``). Before, every fall on them ended the episode: 6 of 7
+bad_height endings in 30 episodes of procedural_0.0.33 were on the double wall run."""
+GET_UP_TILT_ONLY_SKILLS = ("tunnel",)
+"""Exempt modules where a tilt ending is still a fall to get up from (``TerminationCfg.
+get_up_tilt_only_skills``; the user, 2026-12-16): a healthy tunnel pass crouches low enough for the
+height rule, but does not tip over past the (crawl-relaxed) tilt limit for ``recovery_grace_steps``."""
+
+
+GET_UP_STALL_STEPS = 267
+"""Steps (4 s) a robot down after a fall in Procedural has to get up before the stall ends the
+episode (``TerminationCfg.get_up_stall_steps``). 400 (6 s) until procedural_0.0.36, when the user
+shortened it to 4 s: catastrophic_fall_0.0.2 took 2-2.8 s (median) from its back, side or front on
+the pad, 3-4 s at the slow end, and must stand ``get_up_hold`` 0.5 s more; catastrophic_fall_0.0.6,
+driving in Procedural, stood in 2.1-4.6 s (mean per 40 courses). The run's 250 (3.75 s) cut those
+off. CatastrophicFall's own is ``FALL_STALL_STEPS``."""
+
+FALL_STALL_STEPS = 200
+"""Steps (3 s) CatastrophicFall gives a robot down after a fall to get up before the stall ends
+the episode, half of Procedural's 6 s then (the user, 2026-12-14; kept when Procedural's became 4 s): catastrophic_fall_0.0.4 got up 13-15/20,
+the slow get-ups the user sees are the hands-and-knees ones, and a stall ending stops paying them."""
+FALL_SPEED_RANGE = (1.8, 6.5)
+"""m/s CatastrophicFall's courses are drawn from (``ParkourEnvCfg.course_speed_range``; the user,
+2026-12-15). Down, the observation's speed command is the module's: ~1.5 m/s was all
+catastrophic_fall_0.0.5 saw, Procedural shows 2-6, and with 3-6 shown it got up from 2 of 10
+Procedural falls, 7 of 14 with 1.5 shown. 2-6 until catastrophic_fall_0.0.7, 2-6.5 from then: the
+run and wind turbine ask up to 6.5 (``FAST_SPEED_RANGE``, 2026-12-16); from 1.8 after it, the ledge's
+``LEDGE_RELEARN_SPEED_RANGE`` (2026-12-17)."""
+FALL_COURSE_SHARE = 0.8
+"""Episodes CatastrophicFall starts down at one of Procedural's recorded falls
+(``EventCfg.course_fall_share``): 0.6 until 2026-12-15, when the user asked for more of them."""
+
+SPRINT_SPEED = 5.0
+"""m/s the finish asks in Procedural and RecoveryRoll (``ParkourEnvCfg.finish_speed``), RecoveryRoll's
+start pad (``ParkourEnvCfg.start_speed``, 2026-12-12): over the line at a sprint, on the same 2.5 m
+finish pad. Procedural's modules' exits asked it too (``ParkourEnvCfg.module_exit_speed``) from
+2026-12-10 to 12-14, when the user had each module keep one speed (``PROCEDURAL_SPEED_RANGE``)."""
+
+ROLL_SPEED_RANGE = (4.0, 5.0)
+"""m/s Procedural's recovery-roll run-up is drawn from (``ParkourEnvCfg.course_skill_speed_ranges``):
+its specialist ran up at ``ROLL_RUN_SPEED`` 4.5 within 15%, and from an 11 m drop 3 m/s lands
+~4.5 m out, short of the 5 m pit; 4 m/s lands ~6 m out."""
+
+PROCEDURAL_SPEED_RANGE = (3.0, 6.0)
+"""m/s Procedural's module speed is drawn from, each waypoint within 10% of it, as the specialists'
+(``ParkourEnvCfg.course_speed_range``; the user, 2026-12-14: no module asking 5 m/s and 2 m/s at
+once). It replaced the per-skill speed levels, their slow modules and fixed speeds, and the 5 m/s
+exit sprint, which asked 2x the rest of the module or more in 77% of modules (median 3.4x). The
+finish still asks ``SPRINT_SPEED``."""
+
+CAREFUL_SPEED_RANGE = (2.5, 5.0)
+"""m/s Procedural's careful modules (``CAREFUL_SKILLS``) are drawn from in place of 3-6 (the user,
+2026-12-15): procedural_0.0.35, the first at 3-6, lost most on them overnight (beam 0.90 -> 0.66,
+stepping stones 0.76 -> 0.51, water tank 0.96 -> 0.61, stairs up 0.98 -> 0.66, ledge 0.84 -> 0.32
+in level), modules its teachers and its retention policy took slower. The ledge with them until
+2026-12-16, now in ``SPECIALIST_SPEED_RANGES``."""
+CAREFUL_SKILLS = ("beam", "stepping_stones", "water_tank", "ball_balance", "stairs_up")
+TILT_PASSAGE_SPEED_RANGE = (2.0, 4.0)
+"""m/s for the tilt passage, slower still (the user, 2026-12-15): its level fell furthest in
+procedural_0.0.35, 1.0 -> 0.48."""
+FAST_SPEED_RANGE = (4.0, 6.5)
+"""m/s for the open running modules (``FAST_SKILLS``; the user, 2026-12-16): procedural_0.0.35 passed
+them 6-10/10 (the run) and 10/10 (the wind turbine) at every fixed speed from 2 to 6 m/s. Above
+catastrophic_fall_0.0.6's 2-6: ``FALL_SPEED_RANGE`` covers it from catastrophic_fall_0.0.7."""
+FAST_SKILLS = ("run", "wind_turbine")
+PAUSED_SKILLS = ("ball_balance", "air_vent")
+"""Modules Procedural leaves out for now (the user, 2026-12-16), kept built with their settings
+(speed range, get-up exemption) for their return; playback leaves them out too (play.py ``LEFT_OUT``)."""
+SPECIALIST_SPEED_RANGES = {"ledge": (2.0, 3.5), "wall_run_double": (4.5, 6.0), "vertical_ramp": (4.0, 6.0),
+                           "recovery_roll": ROLL_SPEED_RANGE}
+"""m/s Procedural draws these modules from: where their specialist passes (the user, 2026-12-16; the
+ledge 2.5-5 with the careful modules on 2026-12-15, the wall run and ramp 3-6). One module a course at
+procedural_0.0.35's level, 10 courses at each fixed speed of 2/3/4/5/6 m/s, the specialist alone,
+noise-free: climb_0.0.23 on the ledge 10/9/7/1/0 (it stalls at the wall above 4),
+wall_run_double_0.0.2 0/3/8/10/9 and vertical_ramp_0.0.8 1/5/10/10/9 (short of the wall or the lip
+below 4); recovery_roll_0.0.17 0/9/9/10/5. Outside them the labels teach a failure. The cat leap's,
+hurdle's and climb's specialists passed 7-10/10 at every speed and keep 3-6."""
+
+LEDGE_RELEARN_SPEED_RANGE = (1.8, 2.5)
+"""m/s Procedural's ledge is drawn from while the student learns it again (the user, 2026-12-17), in
+place of ``SPECIALIST_SPEED_RANGES``' 2-3.5, which it returns to once the ledge is climbed again. It
+was lost in procedural_0.0.35, the first run at 3-6 m/s (it had been a fixed 1.8): procedural_0.0.32
+on today's body still climbs a level-0.5 ledge 18/20 at 1.8 m/s and 1/20 at 2-3.5; procedural_0.0.38
+0/20 at either, climb_0.0.23 20/20 at both."""
+
+LEDGE_WEIGHT = 3.0
+"""The ledge's weight in Procedural's mix from procedural_0.0.39 (1.3 before; the user, 2026-12-17), as
+the cat leap's: procedural_0.0.38 drew it for ~3% of modules, last in its course below level 0.5."""
+
+CLIMB_TILT_GRACE = 2.0
+"""Seconds tipped over Procedural allows while climbing a ledge, cat leap or vertical ramp
+(``TerminationCfg.climb_tilt_grace``; the user, 2026-12-17)."""
+
+
+def procedural_cfg() -> ParkourEnvCfg:
+    """Procedural: ``parkour_cfg``'s courses, and from 2026-12-03 (the user) a fall where none is
+    meant gets up and runs on instead of ending the episode (``TerminationCfg.get_up``), as the
+    CatastrophicFall specialist (``catastrophic_fall_cfg``) does on its pad, which teaches it by
+    distillation (train.py ``--distill-from``: its run's skill, the fall pad, is what
+    ``info["teacher_skill"]`` reads while down). Down, only getting up counts, as on the pad
+    (``mantle_climb_only``'s terms, ``get_up_time`` 0.2 a step); the fall itself costs its
+    ``fall_penalty`` when it happens, and the module it fell on counts failed, so the curriculum's
+    levels mean what they did. The specialists built on ``parkour_cfg`` keep ending at a fall.
+    Down, the stall clock runs 4 s (``GET_UP_STALL_STEPS``), not 3.75. Starting blocks (80% of
+    plain starts, as on a track) help the sprinter's crouch start, which is distilled in. The double
+    wall run (a 1.1-1.3 m corridor staggered walls and pit) and the vertical ramp (a warped wall with
+    a cat leap lip) are distilled from their specialists. From procedural_0.0.30 each at weight 2, at
+    the taught action noise (distill.TAUGHT_ACTION_NOISE, 0.5) and at its teacher's final speed
+    (``skill_speed_fixed``, as the ledge and cat leap): procedural_0.0.29 (weight 1, noise 1.0, distill
+    coefficient 1) passed neither in training. Its noise-free policy passed the vertical ramp 12/16 at
+    4.3 m/s but 5/16 at the 3.0 floor and 0/16 at its training noise; the double wall run 0/16
+    (its teacher 15/16 in Procedural)."""
+    cfg = parkour_cfg()
+    cfg.finish_speed = SPRINT_SPEED
+    # One speed a module from 3-6 m/s, each waypoint within 10% of it (PROCEDURAL_SPEED_RANGE), no
+    # speed levels; the finish's sprint after it.
+    cfg.course_speed_range = PROCEDURAL_SPEED_RANGE
+    cfg.skill_speed_curriculum = False
+    cfg.events = replace(cfg.events, start_block_share=0.8)
+    cfg.termination = replace(cfg.termination, get_up=True, get_up_exempt_skills=GET_UP_EXEMPT_SKILLS,
+                              get_up_tilt_only_skills=GET_UP_TILT_ONLY_SKILLS, get_up_stall_steps=GET_UP_STALL_STEPS)
+    cfg.reward = replace(cfg.reward, get_up_time=-0.2)
+    # Add wall_run_double and vertical_ramp to Procedural: distilled from their specialists.
+    params = cfg.terrain.params
+    # The double wall run at weight 4 (2 until procedural_0.0.32; the user, 2026-12-08): under the
+    # teacher's drive its driven steps were 3-6% of all, the module too rare in the mix for the first
+    # wall to be seen often; back to 2 once the first wall is learned.
+    cfg.terrain.params = {**params, "skills": (*params.get("skills", DEFAULT_SKILLS), "wall_run_double", "vertical_ramp"),
+                          "skill_weights": {**params.get("skill_weights", {}), "wall_run_double": 4.0, "vertical_ramp": 2.0}}
+    # The double wall run's first wall drawn 4x as often for a stage start (2026-12-07, the user):
+    # procedural_0.0.31 never reached it from the run-up, so its labels came only from starts there.
+    cfg.events = replace(cfg.events, stage_sets=(*cfg.events.stage_sets, "wall_run_double_a", "wall_run_double_b", "vertical_ramp"),
+                         stage_set_weights={**cfg.events.stage_set_weights, "wall_run_double_a": 4.0})
+    cfg = vertical_ramp_rules(wall_run_double_rules(cfg))
+    # The teachers' final speed levels: wall_run_double_0.0.1 5.0, vertical_ramp_0.0.7 4.3 m/s.
+    cfg.skill_speed_fixed = {**cfg.skill_speed_fixed, "wall_run_double": 5.0, "vertical_ramp": 4.3}
+    # The recovery roll distilled from its specialist (2026-12-14, the user), as the double wall run
+    # and the ramp: weight 2, its stage starts, and its run-up at 4-5 m/s (ROLL_SPEED_RANGE) whatever
+    # the course's 3-6. The height and tilt endings are off for the roll itself (RollActor.
+    # suspends_fall_rules), its own endings on.
+    params = cfg.terrain.params
+    cfg.terrain.params = {**params, "skills": (*params["skills"], "recovery_roll"),
+                          "skill_weights": {**params["skill_weights"], "recovery_roll": 2.0}}
+    cfg.events = replace(cfg.events, stage_sets=(*cfg.events.stage_sets, "recovery_roll"))
+    # The careful modules slower (CAREFUL_SPEED_RANGE, TILT_PASSAGE_SPEED_RANGE; 2026-12-15).
+    # Specialists' modules where their specialist passes (SPECIALIST_SPEED_RANGES), the run and the
+    # wind turbine faster (FAST_SPEED_RANGE; both 2026-12-16).
+    cfg.course_skill_speed_ranges = {**cfg.course_skill_speed_ranges,
+                                     **dict.fromkeys(CAREFUL_SKILLS, CAREFUL_SPEED_RANGE),
+                                     "tilt_passage": TILT_PASSAGE_SPEED_RANGE, **SPECIALIST_SPEED_RANGES,
+                                     **dict.fromkeys(FAST_SKILLS, FAST_SPEED_RANGE)}
+    # The ball balance and the air vent out for now (PAUSED_SKILLS; the user, 2026-12-16).
+    params = cfg.terrain.params
+    cfg.terrain.params = {**params, "skills": tuple(s for s in params["skills"] if s not in PAUSED_SKILLS),
+                          "skill_weights": {k: v for k, v in params["skill_weights"].items() if k not in PAUSED_SKILLS}}
+    # The ledge learnt again (the user, 2026-12-17): drawn as often as the cat leap (LEDGE_WEIGHT), at
+    # every height, its level held at 1.0 (skill_level_floor) and half its ledges drawn lower by
+    # failure (ledge_rules' review), at 1.8-2.5 m/s (LEDGE_RELEARN_SPEED_RANGE). procedural_0.0.38
+    # failed every height: 0/20 at level 0.5 and 1.0, and on 1.55 m half never caught.
+    cfg.terrain.params = {**cfg.terrain.params,
+                          "skill_weights": {**cfg.terrain.params["skill_weights"], "ledge": LEDGE_WEIGHT}}
+    cfg.terrain.skill_level_floor = {**cfg.terrain.skill_level_floor, "ledge": 1.0}
+    cfg.course_skill_speed_ranges = {**cfg.course_skill_speed_ranges, "ledge": LEDGE_RELEARN_SPEED_RANGE}
+    # The double wall run at a fifth of the policy's noise, not the taught half (the user, 2026-12-17):
+    # procedural_0.0.38 passed it 13-14/20 noise-free but 6/20 and 1/20 (levels 0, 0.5) at 0.5, its
+    # std at the 0.35 cap (its teacher's 0.15, 19 and 17 of 20 at the same scale).
+    cfg.terrain.skill_action_noise = {**cfg.terrain.skill_action_noise, "wall_run_double": 0.2}
+    # Time to finish a flip over the hands or right itself while climbing (CLIMB_TILT_GRACE).
+    cfg.termination = replace(cfg.termination, climb_tilt_grace=dict.fromkeys(("ledge", "cat_leap", "vertical_ramp"),
+                                                                              CLIMB_TILT_GRACE))
+    return cfg
+
+
+def wall_run_double_rules(cfg: ParkourEnvCfg) -> ParkourEnvCfg:
+    """The double wall run's speeds, the same in its specialist and in Procedural (distilled from
+    it): the single wall run's speed factor, cap and acceleration (``wall_run_cfg``), its speed level
+    from 4.5 m/s up."""
+    single = wall_run_cfg()
+    cfg.skill_speed_factor = {**cfg.skill_speed_factor, "wall_run_double": single.skill_speed_factor["wall_run"]}
+    cfg.skill_speed_cap = {**cfg.skill_speed_cap, "wall_run_double": single.skill_speed_cap["wall_run"]}
+    cfg.skill_speed_floors = {**cfg.skill_speed_floors, "wall_run_double": 4.5}
+    cfg.speed_accel_skills = {**cfg.speed_accel_skills, "wall_run_double": single.speed_accel_skills["wall_run"]}
+    return cfg
+
+
+def vertical_ramp_rules(cfg: ParkourEnvCfg) -> ParkourEnvCfg:
+    """The vertical ramp's speeds, the same in its specialist and in Procedural (distilled from it):
+    speed factor 1.5, cap 4.0, floor 3.0, judged at the plant at 0.8 of the asked speed, ramping up at
+    3.5 m/s². The specialist's 5.5 m/s ``skill_speed_max`` stays its own: here it would raise every
+    Procedural skill's ceiling (procedural_0.0.29's run reached 5.3 m/s, the icy slide 5.5)."""
+    cfg.skill_speed_factor = {**cfg.skill_speed_factor, "vertical_ramp": 1.5}
+    cfg.skill_speed_cap = {**cfg.skill_speed_cap, "vertical_ramp": 4.0}
+    cfg.skill_speed_floors = {**cfg.skill_speed_floors, "vertical_ramp": 3.0}
+    cfg.skill_speed_at_plant = {**cfg.skill_speed_at_plant, "vertical_ramp": 0.8}
+    cfg.speed_accel_skills = {**cfg.speed_accel_skills, "vertical_ramp": 3.5}
+    return cfg
 
 
 def ledge_rules(cfg: ParkourEnvCfg) -> ParkourEnvCfg:
@@ -522,6 +778,11 @@ def cat_leap_rules(cfg: ParkourEnvCfg) -> ParkourEnvCfg:
     return cfg
 
 
+CLIMB_SPEED_RANGE = (2.0, 5.0)
+"""m/s Climb's module speed is drawn from, each waypoint within 10% of it
+(``ParkourEnvCfg.course_speed_range``)."""
+
+
 def climb_cfg() -> ParkourEnvCfg:
     """The ledge specialist (2026-10-27): Procedural's body, rewards and rules on courses of one
     ledge, so every episode is a climb and no old skill can be trained away. Resumed from a
@@ -536,7 +797,7 @@ def climb_cfg() -> ParkourEnvCfg:
     the top that does not pass yet (``ClimbStages``). procedural_0.0.15, with only the wall's foot and its own saved states to
     start from, never got a knee up in 36M steps: no start showed it what follows. The rest start
     at the wall's foot or the course's start, and only those (whole climbs) move the ledge's
-    height."""
+    height. From climb_0.0.22 on the full-range body (``HUMAN_RANGE_ACTION_SCALE``)."""
     cfg = parkour_cfg()  # with the ledge's climbing rules (ledge_rules)
     cfg.reward = replace(cfg.reward, **dict.fromkeys(CAT_LEAP_REWARDS, 0.0))  # no leaps here
     cfg.terrain.skill_review_by_failure = tuple(s for s in cfg.terrain.skill_review_by_failure if s != "cat_leap")
@@ -557,6 +818,9 @@ def climb_cfg() -> ParkourEnvCfg:
     # A run-up at a fixed speed: the ledge's speed curriculum steps it down after slow attempts,
     # and every attempt fails until a climb is learned (climb_0.0.2's fell from 0.6 to 0.5 m/s).
     cfg.skill_speed_curriculum = False
+    # Every target from 2 to 5 m/s, each drawn on its own (from climb_0.0.23; the user, 2026-12-13),
+    # where the run-up asked 1.8 m/s within 15% and the pads 1.2: climbs from a walk to a sprint.
+    cfg.course_speed_range = CLIMB_SPEED_RANGE
     cfg.episode_length_s = 30.0  # a 3 m pad, the ledge and its run-out
     cfg.events = replace(
         cfg.events,
@@ -581,6 +845,11 @@ def climb_cfg() -> ParkourEnvCfg:
     return cfg
 
 
+CAT_LEAP_SPEED_RANGE = (3.0, 6.0)
+"""m/s CatLeap's (and StepUp's) module speed is drawn from, each waypoint within 10% of it
+(``ParkourEnvCfg.course_speed_range``)."""
+
+
 def cat_leap_cfg() -> ParkourEnvCfg:
     """The cat-leap specialist (2026-11-12): Climb's rules on courses of one cat leap (``mod_cat_leap``):
     a run-up, an open pit and a wall to jump at, catch the top with the hands, brace the feet on
@@ -603,6 +872,9 @@ def cat_leap_cfg() -> ParkourEnvCfg:
     # for a visible arc (the user, 2026-11-13; 3.4 m/s at level 1 cleared 2.2 m falling all the way).
     cfg.skill_speed_factor = {**cfg.skill_speed_factor, "cat_leap": 1.3}
     cfg.skill_speed_cap = {**cfg.skill_speed_cap, "cat_leap": 2.6}
+    # Every target from 3 to 6 m/s, each drawn on its own (from cat_leap_0.0.8; the user, 2026-12-14),
+    # the run-up's 2.6 and the pads' with it; not Climb's 2-5.
+    cfg.course_speed_range = CAT_LEAP_SPEED_RANGE
     # The flight and the moves up the wall cannot be held still, so their starts move (the reach
     # at 1.6 m/s, the pull, transition and press rising), each axis of the speed jittered 0.2 m/s.
     cfg.events = replace(cfg.events, stage_sets=("cat_leap",), climb_stage_share=0.75, module_start_share=0.0,
@@ -678,6 +950,11 @@ def step_up_cfg() -> ParkourEnvCfg:
     cfg.events = replace(cfg.events, stage_sets=("step_climb", "step_hurdle"), stage_set_weights={},
                          climb_stage_share=0.5, module_start_share=0.0, climb_start_share=0.0,
                          stage_motion_share=0.0)
+    # Targets as CatLeap's from step_up_0.0.7 (the user, 2026-12-14): one speed per module from 3-6
+    # m/s, each waypoint within 10% of it, in place of the speed levels (step_up_0.0.5 ended at
+    # hurdle 2.45-2.7, climb 1.8 m/s); StepUpSpeed's too.
+    cfg.course_speed_range = CAT_LEAP_SPEED_RANGE
+    cfg.skill_speed_curriculum = False
     return cfg
 
 
@@ -828,7 +1105,7 @@ def wall_run_cfg() -> ParkourEnvCfg:
     0.8 m onto the landing. Half the episodes start from one of its stages (``climb_starts.
     WALL_RUN``: run-up, last stride, take-off, plant, stride, cross, push-off, landing), drawn by the stage curriculum
     from the landing back, each aimed at the next waypoint ahead of it and moving at the run's
-    speed; the rest run the whole module from the start pad and move its level. Going from pose to
+    speed; the rest run the whole module from the start pad and move its level (three in four from a stage 2026-11-22 to 11-29). Going from pose to
     pose pays 30 a stage (``stage_pose``), as StepUp's does. A good specialist then teaches
     Procedural by distillation, as Climb, CatLeap and StepUp do."""
     cfg = parkour_cfg()
@@ -856,18 +1133,359 @@ def wall_run_cfg() -> ParkourEnvCfg:
     # before the plant: ~0.97 a step for the push replayed, ~0.15-0.2 for wall_run_0.0.15, which
     # passed 0/16 from step 12 and before for 6 h. Up to 66 from the push's first state, ~36 from
     # the stomp (step 11): about a stage_pose stage.
-    cfg.reward = replace(cfg.reward, stage_pose=30.0, motion_tracking=3.0, **dict.fromkeys(CAT_LEAP_REWARDS, 0.0))
+    # A fast plant pays up to 40 (wall_plant_speed, 2026-11-28): twice the wall's waypoint bonus,
+    # nothing at wall_run_0.0.20's 2.4 m/s plants that fell, all of it at the 3.3 m/s that finish.
+    cfg.reward = replace(cfg.reward, stage_pose=30.0, motion_tracking=3.0, wall_plant_speed=40.0,
+                         **dict.fromkeys(CAT_LEAP_REWARDS, 0.0))
     cfg.episode_length_s = 20.0  # a pad, the 4-5 m run-up, the pit, the landing and the finish
     # Stage starts neither turned nor moved sideways (Climb's 6 deg and 10 cm): against the wall
     # either sank a foot or hand into its face, or pulled them off it. Half the run-up's starts
     # along its recorded move into the take-off and onto the wall (``step_motions``; the user,
     # 2026-11-20: wall_run_0.0.3 never got from running to the take-off), the rest on its stretch.
-    # Three in four episodes from a stage (2026-11-22; half until then): a course start is a whole
-    # run-up, 0/20 through wall_run_0.0.8, and the stages that build it need the starts.
-    cfg.events = replace(cfg.events, stage_sets=("wall_run",), stage_set_weights={}, climb_stage_share=0.75,
+    # Half the episodes from a stage (three in four 2026-11-22 to 11-29, while a course start, a
+    # whole run-up, passed 0/20 through wall_run_0.0.8). wall_run_0.0.22 runs the course at level 1
+    # and 5 m/s 15/16, but its run-up starts, 1-3 m before the pit in stride (shorter than the
+    # module's own 4-5 m), 1/16: whole runs now hold the move, the stages its variations.
+    cfg.events = replace(cfg.events, stage_sets=("wall_run",), stage_set_weights={}, climb_stage_share=0.5,
                          module_start_share=0.0, climb_start_share=0.0, stage_motion_share=0.5,
                          stage_velocity_noise=0.2, stage_yaw_range=0.0, stage_lateral_range=0.0)
     return cfg
+
+WALL_RUN_DOUBLE_SPEED_RANGE = (4.0, 6.0)
+"""m/s WallRunDouble's module speed is drawn from, each waypoint within 10% of it
+(``ParkourEnvCfg.course_speed_range``; the user, 2026-12-14)."""
+
+
+def wall_run_double_cfg() -> ParkourEnvCfg:
+    """The double wall run's specialist (2026-11-29, the user): WallRun's body, rules, rewards and
+    training on courses of one double wall run (``mod_wall_run_double``): a run-up, a pit 2.4 m long
+    at level 0 and 3.4 m at level 1, a wall on each side of a corridor 1.1-1.3 m wide, staggered, and
+    a landing 0.2 m lower. Its waypoints on the walls each count a foot on their own wall alone, the
+    second's height rule 0.3-0.2 m lower. Its stages are the single wall run's, the run-up to the
+    plant on the first wall (``WALL_RUN_DOUBLE_A``) and the plant to the landing on the second
+    (``WALL_RUN_DOUBLE_B``); a plant on either pays ``wall_plant_speed``. Started from a WallRun
+    checkpoint (the user: wall_run_0.0.23), its speed level started and stayed from 4.5 m/s up to
+    5: the single wall run's kick crosses its 2 m pit at 4-5 m/s, and each wall costs ~0.6-0.9 m/s.
+    From wall_run_double_0.0.2 its speed is drawn instead (``WALL_RUN_DOUBLE_SPEED_RANGE``)."""
+    cfg = wall_run_cfg()
+    cfg.terrain.params = {**cfg.terrain.params, "skills": ("wall_run_double",), "skill_weights": {"wall_run_double": 1.0}}
+    wall_run_double_rules(cfg)
+    cfg.terrain.skill_action_noise = {**cfg.terrain.skill_action_noise, "wall_run_double": 1.0}
+    cfg.events = replace(cfg.events, stage_sets=("wall_run_double_a", "wall_run_double_b"))
+    # From wall_run_double_0.0.2 (the user, 2026-12-14) no speed level: one speed per module from
+    # 4-6 m/s, each waypoint within 10% of it (course_speed_range), stage starts moving at it; 0.0.1's
+    # level sat at its 5 m/s ceiling. Procedural keeps wall_run_double_rules' level.
+    cfg.course_speed_range = WALL_RUN_DOUBLE_SPEED_RANGE
+    cfg.skill_speed_curriculum = False
+    return cfg
+
+
+VERTICAL_RAMP_SPEED_RANGE = (4.0, 7.0)
+"""m/s VerticalRamp's module speed is drawn from, each waypoint within 10% of it
+(``ParkourEnvCfg.course_speed_range``; the user, 2026-12-14)."""
+
+
+def vertical_ramp_cfg() -> ParkourEnvCfg:
+    """The vertical-ramp specialist (a warped wall, 2026-11-30, the user): CatLeap's rules and rewards
+    on courses of one vertical ramp (``mod_vertical_ramp``): a 4-5 m run-up into a curve that turns
+    from flat to vertical, a straight face to the lip 2.2 m up at level 0 and 3.2 m at level 1, and a
+    top to climb onto. Its lip is a cat leap's (``LedgeActor``, the edge catch), so the catch and
+    the climb out are the cat leap's, and a CatLeap checkpoint is the natural start (the user:
+    cat_leap_0.0.6). Three in four episodes start from a stage (``climb_starts.VERTICAL_RAMP``: the
+    curve's steps, the launch, then the cat leap's reach, hang and climb-out), from the reach back
+    down the curve; the rest run the whole ramp from the pad and move its level.
+
+    Its run-up has a speed level up to 5.5 m/s (the user, 2026-11-30): the run's speed is the rise,
+    ~1.0-1.5 m of it at these speeds, so the level rises 0.25 m/s a step to 5.5 (cap 4 plus 1.5
+    headroom, ``skill_speed_max`` raised to it). It started and stayed at 4.5 until 2026-12-01,
+    when vertical_ramp_0.0.3's robot climbed the curve from stage starts but fell on every run-up
+    from the pad within ~0.3 s of reaching 4.5 (a cat leap's checkpoint, which ran 2.6). From then
+    it starts at 3.0 (factor 1.5 of 2.0, its floor) and moves on the run-up alone: up when 75% of a
+    window's first feet on the curve land at 0.8 of the asked speed or faster, passed or not
+    (``skill_speed_at_plant``); the stage starts keep their poses' own ~4.4 m/s up the curve.
+    At 0.9 until 2026-12-01 (vertical_ramp_0.0.4): its robot slows to ~0.9 of its peak as the
+    foot lands on the curve and the asked speed is jittered +-15%, so ~55% counted and the level
+    sat at 3.0-3.1 m/s while it passed 9/10 at 4.0 from the pad.
+    The first foot on the curve pays ``wall_plant_speed`` by the run's speed then (the wall run's
+    take-off state reward, 2026-11-28: its run-up learned a slow, early plant that fell)."""
+    cfg = cat_leap_cfg()
+    # From vertical_ramp_0.0.8 (the user, 2026-12-14) no speed level: one speed per module from 4-7
+    # m/s, each waypoint within 10% of it (course_speed_range), stage starts moving at it; 0.0.7's
+    # level sat at ~4.2-4.4 m/s. The run-up's plant still pays wall_plant_speed by its speed.
+    cfg.course_speed_range = VERTICAL_RAMP_SPEED_RANGE
+    cfg.terrain.params = {**cfg.terrain.params, "skills": ("vertical_ramp",), "skill_weights": {"vertical_ramp": 1.0}}
+    cfg.terrain.skill_review_by_failure = ("vertical_ramp",)
+    cfg.terrain.skill_review_shares = {"vertical_ramp": 0.5}
+    cfg.terrain.skill_action_noise = {**cfg.terrain.skill_action_noise, "vertical_ramp": 1.0}
+    vertical_ramp_rules(cfg)
+    cfg.skill_speed_max = 5.5
+    cfg.events = replace(cfg.events, stage_sets=("vertical_ramp",))
+    # ledge_arms and ledge_legs draw the joints to a leap's flight from its take-off edge, here the
+    # curve's foot: up the curve that would be arms overhead and knees tucked while running (the
+    # set names no reach poses, so they pay nothing; 0 says so). The plant pays 0 at 3.5 m/s or
+    # slower, 40 at 4.5 or faster. From 2026-11-30 (vertical_ramp_0.0.3) each own step landing where
+    # the step's and the top step's poses plant pays up to 40 more by how far ahead of the hips the
+    # foot lands (touchdown_reach): 0.0.2's ran on into the face off sprint steps.
+    # From 2026-12-02 (the user: climb as a person does, with the legs, not by pressing out on the
+    # arms) the higher foot's rise while both hands grip pays ledge_best's 100 a metre (ledge_foot:
+    # ~100 for a foot brought from the stuck hang's 1 m under the lip to it), and stage_pose goes on
+    # from the pose the robot is nearest when it skipped the next (stage_pose_skip, within 4 reaches:
+    # the stuck hangs sat 2.2-3.2 reaches from the press and the transition, the score on the launch).
+    # vertical_ramp_0.0.6 still lifted on its arms (74-79% of their torque, the feet 1.14 m under the
+    # top as the hips reached it, as 0.0.5), so from 2026-12-02 (the user) the arms' effort costs
+    # while a hand grips (grip_arm_effort, 2 a step at the limit: 0.0.6's climb-outs from the pad cost
+    # ~75-150 of their ~1150, its stalls from the transition ~210; at 1, below ledge_foot's ~100
+    # that changed nothing).
+    cfg.reward = replace(cfg.reward, ledge_arms=0.0, ledge_legs=0.0, wall_plant_speed=40.0,
+                         wall_plant_speed_range=(3.5, 4.5), touchdown_reach=40.0, ledge_foot=True,
+                         stage_pose_skip=4.0, grip_arm_effort=-2.0)
+    return cfg
+
+
+def crouch_start_cfg() -> ParkourEnvCfg:
+    """Procedural with half its plain starts (those without a stage start) in a sprinter's set
+    (2026-12-02, the user): one of ``climb_starts.START_POSES`` at random, mirrored, jittered
+    (``EventCfg.start_pose_*``), on surfaces of random friction besides the usual mass and motor
+    randomization; the push off the hands into a run is learned from Procedural's own rewards.
+    procedural_0.0.28 rose from none (0/60 of the first crouch).
+
+    crouch_start_0.0.1 rose (17/30) but pattered out of it (the user, 2026-12-02: "shuffles its legs,
+    feet and knees too much"): ~7.5 touchdowns a second, 0.25-0.45 m each, Procedural's own run. So
+    the drive, up to 2.5 s on the start pad (``EventCfg.start_pose_drive``), pays steps by the time
+    they take as the Run task's (``RewardCfg.feet_step_ahead_start_period``, 0.25 s: full pay at 4 Hz
+    and below), with no retention teacher relabelling it as that run.
+
+    And its push slipped on the flat floor (the user, 2026-12-03; 7-8 cm back in the first 0.8 s), so
+    eight in ten sets start with blocks behind the feet as on a track (``EventCfg.start_block_share``,
+    ``scene.START_BLOCKS``), the rest on the flat, to rise from either."""
+    cfg = parkour_cfg()
+    cfg.events = replace(cfg.events, start_pose_share=0.5, randomize_friction=True, start_pose_drive=2.5,
+                         start_block_share=0.8)
+    cfg.reward = replace(cfg.reward, feet_step_ahead_start_period=0.25)
+    return cfg
+
+
+def catastrophic_fall_cfg() -> ParkourEnvCfg:
+    """The catastrophic-fall specialist (2026-12-02, the user): Procedural's body, observations and
+    rules on courses of one flat fall pad (``mod_fall_pad``), every episode started fallen on it
+    (``climb_starts.GET_UP``): face down, on its side or back, sitting or kneeling, as hand-made or
+    from a real fall recorded running Procedural and the wall runs, or a limp drop. It gets up on its
+    spot and stands 1 s (``GetUpActor``), then walks 3.5 m to the finish, back into running. Later
+    Procedural's fall rule, where a fall is not part of a module (its crawls, climbs and ceilings
+    are exempt), hands such states to it instead of ending the episode, by distillation as Climb's
+    and the others' moves joined Procedural.
+
+    No fall ends an episode here (no height or tilt rule): only the 10 s run out, or rolling off the
+    pad into the pit. While down only getting up counts (``mantle_climb_only``): the torso's height
+    (``vertical_progress``, two-sided), the pose score from pose to pose, 30 a stage as the other
+    specialists', and impacts, the head on the floor and joint limits; each step still down costs
+    0.2 (``get_up_time``, ~13 a second). The stage curriculum walks back from the squat to face down
+    (``ClimbStages``), every pose started; the torso gets an upward pull of half the robot's weight,
+    0.1 of it less each time a worker's window of get-ups passes 75% (``get_up_assist``).
+
+    From catastrophic_fall_0.0.3 (2026-12-03, the user) six in ten episodes (eight from 0.0.6,
+    ``FALL_COURSE_SHARE``) start down at one of Procedural's own falls where it lay
+    (``course_fall_share``, ``climb_starts.course_falls``): on a module like the one it fell on, at its level, beside the pit, on the stairs or the rubble, the
+    course 1-2 m wide. 0.0.2, pad-trained, got up from 1 of 14 such falls. Those get up under
+    Procedural's get-up rules (``TerminationCfg.get_up``: the pad's waypoints in the observation,
+    6 s on the stall clock, the pit and the course's edges ending it), and standing 0.5 s is the goal.
+    The rest stay on the pad, so what it learnt there holds. From 0.0.6 (2026-12-15, the user) its
+    courses ask 1.8-6.5 m/s (``FALL_SPEED_RANGE``), the speed command Procedural shows while down."""
+    cfg = parkour_cfg()
+    cfg.terrain.params = {
+        **{key: value for key, value in cfg.terrain.params.items() if key != "trailing_skills"},
+        "skills": ("fall_pad",), "skill_weights": {"fall_pad": 1.0}, "num_modules": 1, "num_modules_growth": 0,
+    }
+    cfg.terrain.skill_review_by_failure = ()
+    cfg.terrain.skill_review_shares = {}
+    cfg.terrain.skill_promote_rate, cfg.terrain.skill_demote_rate = 0.75, 0.5  # a specialist's, as Climb's
+    cfg.terrain.skill_action_noise = {**cfg.terrain.skill_action_noise, "fall_pad": 1.0}  # full noise: a new move
+    cfg.episode_length_s = 10.0
+    cfg.termination = replace(cfg.termination, bad_height=False, bad_orientation=False,
+                              get_up_stall_steps=FALL_STALL_STEPS)
+    cfg.reward = replace(cfg.reward, stage_pose=30.0, get_up_time=-0.2, **dict.fromkeys(CAT_LEAP_REWARDS, 0.0))
+    cfg.events = replace(cfg.events, stage_sets=("get_up",), stage_set_weights={}, climb_stage_share=1.0,
+                         module_start_share=0.0, climb_start_share=0.0, stage_motion_share=0.0,
+                         get_up_assist=0.5, get_up_assist_step=0.1, stage_start_always=True,
+                         course_fall_share=FALL_COURSE_SHARE, course_fall_by_failure=True)
+    # Courses at 1.8-6.5 m/s, one speed a module (FALL_SPEED_RANGE): what Procedural shows while down.
+    cfg.course_speed_range = FALL_SPEED_RANGE
+    cfg.skill_speed_curriculum = False
+    return cfg
+
+
+def recovery_roll_cfg() -> ParkourEnvCfg:
+    """The recovery-roll specialist (2026-12-04, the user): Procedural's body, observations and rules
+    on courses of one drop (``mod_recovery_roll``). From 2026-12-10 (the user: dramatic to watch) a
+    running long jump off a tower: 12 m of run-up at 4.5 m/s, a landing 3-11 m below (each course
+    draws its drop up to its level's: 3 m at level 0, 11 m at level 1; 7-11 m by level alone until
+    2026-12-12) past a pit 3 m long up to 7 m drops and 5 m from 11 m (``climb_starts.ROLL_DROP_RANGE``,
+    ``ROLL_GAP_RANGE``);
+    until then a 0.6-1.6 m drop walked off at 2.5 m/s, where recovery_roll_0.0.10 learned the roll.
+    The waypoint at the landing's end counts only once the robot has rolled (the trunk down over on
+    the landing, the head turned over) and stood up again for 0.5 s facing on down the course
+    (``RollActor``). The touchdown must be on the feet (``bad_landing``), the roll must count within
+    1.5 s of it with no lying on the stomach (``no_roll``), and the robot must be up within 2.5 s of
+    the roll (``slow_get_up``) without turning around (``turned_around``): 0.0.10 landed on its hands
+    and chest, lay there ~0.8 s, rolled, lay on its side and crawled up. Later Procedural takes it by
+    distillation, as Climb's and the others' moves did, for its own drops.
+
+    Three in four episodes start from a stage (``climb_starts.RECOVERY_ROLL``), the rest run off the
+    edge from the course's start and move the drop's level. From the edge until the robot is up
+    again the speed command is 0 (``RollActor.holds_speed``): the landing is scored by its poses
+    and its waypoint, not by speed. The stages: the take-off at the edge, the drop just
+    before touchdown (started falling), the landing with the hands coming down, the crouch with the
+    lead hand planted and the chin tucked, the shoulder down (a target only), curled across the back
+    (started turning), the seat (a target only), pushing up off both hands behind it, the squat over
+    both feet, standing. The pose score pays 30 a
+    stage along that line (``stage_pose``), as the other specialists' do, a pose at a time. The
+    head on the floor costs 3 a step (``head_contact``, Procedural's 1:
+    the chin's tuck is what keeps a roll off the head, the coaches' first rule), the rest of the
+    impacts as Procedural's.
+
+    No fall ends an episode (no height or tilt rule: the roll is upside down), only the 12 s run
+    out, a stall, or going off the landing into the pit. Full action noise for a move no checkpoint
+    knows, and a fixed run-off speed: the drop's level, not its speed, is the curriculum."""
+    cfg = parkour_cfg()
+    cfg.terrain.params = {
+        **{key: value for key, value in cfg.terrain.params.items() if key != "trailing_skills"},
+        "skills": ("recovery_roll",), "skill_weights": {"recovery_roll": 1.0}, "num_modules": 1, "num_modules_growth": 0,
+    }
+    cfg.terrain.skill_review_by_failure = ()
+    cfg.terrain.skill_review_shares = {}
+    cfg.terrain.skill_promote_rate, cfg.terrain.skill_demote_rate = 0.75, 0.5  # a specialist's, as Climb's
+    cfg.terrain.skill_action_noise = {**cfg.terrain.skill_action_noise, "recovery_roll": 1.0}  # full noise: a new move
+    cfg.skill_speed_curriculum = False
+    cfg.skill_speed_factor = {**cfg.skill_speed_factor, "recovery_roll": ROLL_RUN_SPEED / cfg.base_speed}
+    cfg.skill_speed_cap = {**cfg.skill_speed_cap, "recovery_roll": ROLL_RUN_SPEED}
+    cfg.finish_speed = SPRINT_SPEED  # up from the roll and away at a sprint
+    cfg.start_speed = SPRINT_SPEED  # and off the start at once (WP 1; the user, 2026-12-12)
+    cfg.sprint_jitter = 0.1  # both within 10% (the user, 2026-12-12); the run-up's 4.5 within speed_jitter's 15%
+    cfg.episode_length_s = 12.0
+    cfg.termination = replace(cfg.termination, bad_height=False, bad_orientation=False)
+    # A fall, and a stiff landing run on (no_roll, charged as one), cost 40 (Procedural's 10):
+    # recovery_roll_0.0.2's first 1.5 h (2026-12-05) learned to land stiff and sprint the 4.5 m to
+    # that ending, ~13 of progress, rather than go down; its whole runs went from 8/20 to 0/20.
+    # The line is a strict sequence (stage_pose_max_leap 1: the next pose or the one after, no
+    # stage_pose_skip). Until recovery_roll_0.0.2 any later pose within reach counted, and the skip
+    # (the vertical ramp's 4) jumped to the nearest: a robot running upright through the landing's end
+    # is at roll_stand, the last pose, and a stiff sprint collected the whole line's 300 (10 x 30)
+    # without rolling.
+    # The roll itself pays 50 once, the step the back first takes the floor (RollActor.milestone, through
+    # ledge_milestone's slot; the user, 2026-12-08): 0.0.5 and 0.0.6, paid by the poses alone, unlearned it.
+    # Down after the roll, turning on forward pays 0.5 a step per rad/s up to 4 (roll_turn: ~2 a step
+    # at a roll's rate, ~130 over a 1 s roll-out), turning back nothing (the user, 2026-12-08), nor on
+    # past the seat (RollActor.PAID_TURN, 2026-12-10): 0.0.11 earned it again by diving from the seat
+    # onto its chest, spinning round and pushing up, now also ended turned_over (RollActor.face_down).
+    # Down after the roll, each new closest the feet come in toward the hips pays 100 a metre
+    # (roll_tuck, RollActor.tuck_gain: from the seat's 0.65 m in to the tuck's 0.18, ~47 in all; the
+    # user, 2026-12-12): recovery_roll_0.0.14 sat with its legs out (feet ~0.5 m ahead of the butt) and
+    # never got up from there, but stood 8/8 from the tuck.
+    # Imitation (the user, 2026-12-09): no run got the head over (0.0.2-0.0.9), and open-loop holds of
+    # the poses stall head-down. A kinematic clip through the line's poses from the drop to standing
+    # (RECOVERY_ROLL.clip, keyframe_clip, ~3.1 s) is started along (stage_motion_share; always for the
+    # target-only drop, shoulder, back and sit) and tracked to its end after such a start: the
+    # joints at 1 a step (motion_tracking) and the trunk's orientation at 2 (motion_tracking_root),
+    # up to ~600 over the whole clip, both paid while rolling (MANTLE_TERMS).
+    cfg.reward = replace(cfg.reward, stage_pose=30.0, stage_pose_max_leap=1, head_contact=-3.0, fall_penalty=-40.0,
+                         ledge_milestone=50.0, roll_turn=0.5, roll_tuck=100.0, motion_tracking=1.0, motion_tracking_root=2.0,
+                         **dict.fromkeys(CAT_LEAP_REWARDS, 0.0))
+    cfg.events = replace(cfg.events, stage_sets=("recovery_roll",), stage_set_weights={}, climb_stage_share=0.75,
+                         module_start_share=0.0, climb_start_share=0.0, stage_motion_share=0.8,
+                         stage_velocity_noise=0.2, stage_yaw_range=0.1, stage_lateral_range=0.1)
+    return cfg
+
+
+def run_cfg() -> ParkourEnvCfg:
+    """The run specialist (2026-12-02, the user: a better running gait, the arms above all, and longer
+    strides; December plan item 2): Procedural's body, observations and rules on courses of two run
+    modules (12-40 m of flat ground), so every episode runs and nothing else is trained away. A good
+    specialist then teaches Procedural's runs by distillation, as Climb's and the others' moves did.
+
+    procedural_0.0.28, played on runs (2026-12-02), took 490-530 steps a minute at every speed, 0.31 m
+    a step at 3 m/s to 0.49 m at 6 m/s, ran 3.85 m/s at a 5 m/s command and 4.19 at 6; its thighs
+    swung between 66 and 20-34 deg ahead of the torso, never behind it, the torso leaned back 4-7
+    deg, and the arms swung 13-20 cm, with the legs at 2-3 m/s (correlation 0.6-0.7) but not at 5-6
+    (0.06-0.08). The step reward paid per step, as much for a shuffle as for a stride
+    (``RewardCfg.feet_step_ahead_period``).
+
+    So, after the user's gait-analysis figure (initial contact, mid stance, toe-off, the float):
+    - the arms and legs are drawn to the stride's poses (``climb_starts.STRIDE_POSES``) at the gait's
+      phase, read from the feet (``run_arm_pose`` up to 1.0 a step, ``run_leg_pose`` 0.5: the arms first);
+    - a step pays for the time it took, in full for a 4 Hz step reaching 0.25 s of the command
+      (1.25 m at 5 m/s), and less for a quicker, shorter one (``feet_step_ahead_period``), up to 8 a
+      0.25 s step (~0.5 a control step, about what the shuffle earned per step);
+    - four in ten episodes start in stride from one of the poses, mirrored half the time, moving at
+      the run's speed level (DeepMimic's reference-state starts), the rest standing (the crouched
+      start is CrouchStart's);
+    - faster than ever (the user, 2026-12-02: 5-8 m/s): the run's speed level starts at 4.5 m/s, never
+      goes below it, and rises 0.25 m/s a step up to 8, at speed only within 20% and 1 m/s of the
+      command (Procedural's 30% and 1.5 m/s let its run level reach the 5 m/s ceiling running 3.85),
+      a fifth of the runs slower (between 4.5 and the level) to keep the gait at any speed; progress
+      pays up to 8.5 m/s (``clip_progress``, Procedural's 6).
+
+    run_0.0.1 (2026-12-02, 2.5 h) ran faster than ever (5.03 m/s at an 8 m/s command, noise-free) but
+    by lengthening a shuffle: ~460 steps a minute, 0.53-0.66 m a step, 0.06 s on the ground; the
+    elbows ~50 deg more bent than the stride's, knees never straighter than 58 deg, the thigh never
+    behind the body, the torso leaning 2-12 deg back. Its pose scores fell (arms 0.17 -> 0.14, legs
+    0.18 -> 0.12): at 0.19 a step against progress's 3.5 and ~0.6 rad from the poses, out in the
+    kernel's tail, and the stride's 0.15 a step, they bought nothing. So from run_0.0.2 (the user: make
+    the rewards compelling for the right gait): the kernel widened to 0.6 rad (``run_pose_sigma``),
+    arms 3.0 and legs 2.0 a step at most, the lean three times a joint's weight in the legs' score,
+    paid only running at 75% of the command or faster (``run_pose_min_speed_share``: no posing slowly),
+    and the step reward doubled to 16 (a 4 Hz stride ~1 a step against the shuffle's ~0.4).
+
+    run_0.0.2 (8 h) took the stride: 316 steps a minute, 0.75-0.92 m a step, the thigh 11-13 deg
+    behind at toe-off, arm-leg 0.65; but no faster (3.94 / 4.87 m/s at 5 / 8 asked; the level 4.6-5.4),
+    the hands over-swinging (79 cm, elbows snapping straight), the torso still 0-5 deg back. At 7-8
+    m/s the knee's action sat at its -110 deg end on 43-45% of steps. So from run_0.0.3 (the user,
+    2026-12-03): the knee's action reaches 145 deg (scale 2.0, Run's alone; 160 on the one body from 2026-12-14), the stride's
+    swing folds to 135 and leans 8 deg (``make_climb_keyframes.RUN_POSES``), and the kernel narrows
+    to 0.5 rad now the run is ~0.4 from the poses.
+
+    run_0.0.3 at 2.7 h ran 3.70 m/s at a 5 m/s command and 4.78 at 8: the run ends at its goal and
+    progress pays by distance, so the gait rewards, ~2.3 a step paid by the second, paid it to take
+    longer. From run_0.0.4 they pay by the metre (``gait_per_metre_cap``, the user, 2026-12-03).
+
+    run_0.0.4 (stopped at 7 h) peaked at 3.2 h (4.06 / 5.03 m/s at 5 / 8 asked, ~350 steps a minute,
+    no falls), then drifted to 285 steps a minute and 0.82-1.0 m a step, slower, falling 4/6 at 8.
+    From a standstill it rocked back, ran upright (~0 deg lean) in slow 0.22-0.30 s steps and
+    stalled ~0.5 s at 2.2 m/s; the torso twisted +-11 deg a step and the feet landed 0.03-0.5 m
+    apart. The step reward paid only steps 0.25 s long reaching 0.25 s of the command, from the
+    first, and nothing shaped the drive (the poses pay from 75% of the command). So from run_0.0.5
+    (the user, 2026-12-03): steps judged against the robot's own speed with a step-rate target of
+    0.18 s (333 a minute, ``feet_step_ahead_own_speed``), the stride's length then growing with
+    the speed; below 75% of the command the legs' pose pays a 20 deg drive lean easing to the
+    stride's 8 (``run_drive_lean``); and the action noise capped at 0.2 (``train.TASK_DEFAULTS``)."""
+    cfg = parkour_cfg()
+    cfg.terrain.params = {
+        **{key: value for key, value in cfg.terrain.params.items() if key != "trailing_skills"},
+        "skills": ("run",), "skill_weights": {"run": 1.0}, "num_modules": 2, "num_modules_growth": 0,
+    }
+    cfg.terrain.skill_review_by_failure = ()
+    cfg.terrain.skill_review_shares = {}
+    cfg.terrain.skill_promote_rate, cfg.terrain.skill_demote_rate = 0.75, 0.5  # a specialist's, as Climb's
+    # A run's level only sets its run clock, off here (parkour.RUN_CLOCK_SHARE): level 1 throughout.
+    cfg.terrain.skill_difficulty = {"run": 1.0}
+    cfg.skill_speed_floors = {**cfg.skill_speed_floors, "run": 4.5}
+    cfg.skill_speed_max = 8.0
+    cfg.skill_speed_covered, cfg.skill_speed_gap = 0.8, 1.0
+    cfg.episode_length_s = 20.0  # 12-40 m of run and the pads, at 4.5 m/s and up
+    cfg.reward = replace(
+        cfg.reward, **dict.fromkeys(CAT_LEAP_REWARDS, 0.0),
+        clip_progress=8.5, feet_step_ahead=16.0, feet_step_ahead_period=0.18, feet_step_ahead_margin_time=0.18,
+        feet_step_ahead_own_speed=True,
+        run_arm_pose=3.0, run_leg_pose=2.0, run_pose_sigma=0.5, run_pose_lean_weight=3.0, run_pose_min_speed_share=0.75,
+        run_drive_lean=20.0, gait_per_metre_cap=1.25,
+    )
+    from .climb_starts import STRIDE_POSES
+
+    # No stage starts (no staged obstacle on a run; Procedural's sets stay named, inert). The crouched
+    # starts train in CrouchStart (crouch_start_cfg), so none here.
+    cfg.events = replace(cfg.events, climb_stage_share=0.0, module_start_share=0.0, climb_start_share=0.0,
+                         stage_motion_share=0.0, start_pose_share=0.4, start_poses=tuple(STRIDE_POSES))
+    return cfg
+
 
 def make_ablation_cfg(name: str, base: ParkourEnvCfg | None = None) -> ParkourEnvCfg:
     if name not in ABLATIONS:
@@ -882,13 +1500,24 @@ def make_ablation_cfg(name: str, base: ParkourEnvCfg | None = None) -> ParkourEn
 TASKS: dict[str, Callable[[], ParkourEnvCfg]] = {
     "Flat": flat_cfg,
     "Rough": rough_cfg,
-    "Procedural": parkour_cfg,
+    "Procedural": procedural_cfg,
     "Climb": climb_cfg,
     "CatLeap": cat_leap_cfg,
     "StepUp": step_up_cfg,
     "StepUpSpeed": step_up_speed_cfg,
     "WallRun": wall_run_cfg,
+    "WallRunDouble": wall_run_double_cfg,
+    "VerticalRamp": vertical_ramp_cfg,
+    "CatastrophicFall": catastrophic_fall_cfg,
+    "RecoveryRoll": recovery_roll_cfg,
+    "CrouchStart": crouch_start_cfg,
+    "Run": run_cfg,
 }
+
+CURRICULUM_TASK: dict[str, str] = {"CrouchStart": "Procedural"}
+"""Tasks whose courses and levels are another's (train.py restores a checkpoint's levels between
+them): CrouchStart is Procedural with crouched starts added."""
+
 
 for _ablation in ABLATIONS:
     _slug = "".join(part.capitalize() for part in _ablation.split("-"))

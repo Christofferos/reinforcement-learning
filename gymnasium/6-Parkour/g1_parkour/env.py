@@ -15,22 +15,43 @@ from gymnasium.spaces import Box
 from . import mdp, symmetry
 from .env_cfg import ParkourEnvCfg, TerrainCfg
 from .robots import get_robot
-from .scene import SCAN_CLIPPED_RGBA, SCAN_MARKER_RGBA, build_scene_xml, default_build_dir
+from .scene import (SCAN_CLIPPED_RGBA, SCAN_MARKER_RGBA, START_BLOCK_HALF_SIZE, START_BLOCK_PARKED, START_BLOCKS,
+                    build_scene_xml, default_build_dir)
 from .camera import EYE_MOUNT, LEGACY_NAMES, STABLE_EGOCENTRIC, StableEyeCamera, WallFade, camera_frame
 from .water import WaterEffects, WaterPhysics
 from .terrain import build_terrain
-from .terrain.actors import LedgeActor, StepActor
-from .terrain.parkour import DEFAULT_SKILLS
+from .terrain.actors import GetUpActor, LedgeActor, RollActor, StepActor
+from .terrain.parkour import DEFAULT_SKILLS, START_PAD, VERTICAL_RAMP_CURVE
 from .climb_motions import CLIMB_MOTIONS
 from .cat_leap_motions import CAT_LEAP_MOTIONS
 from .step_motions import STEP_MOTION_ACTIONS, STEP_MOTIONS
+from .keyframe_clip import keyframe_clip, quat_distance, slerp
 from .climb_starts import (
-    STAGE_SETS, ClimbStages, ClimbStarts, ClimbState, StageSet, failure_rate, place_approach,
+    STAGE_SETS, START_POSES, STRIDE_ORDER, STRIDE_POSES, ClimbStages, ClimbStarts, ClimbState, CourseFall, StageSet,
+    course_falls, failure_rate, place_approach,
 )
 
 SUPPORT_NORMAL_Z = 0.5
 """A terrain contact whose normal has |z| above this supports weight (ground, a block top); at or
 below it the contact is on a face steeper than 60 degrees (a block side, a stair riser)."""
+
+DRIVE_POINTS = {
+    "ledge": ("catch", "knee_on_top"),
+    "wall_run_double": ("wall_a", "wall_b"),
+    "recovery_roll": ("takeoff", "touchdown", "rolled"),
+}
+"""Per module, the points along its move, first to last, a teacher driving an attempt there hands
+control back at (``ParkourEnv._drive_points``; train.py ``--teacher-drive-held``, the user,
+2026-12-17): the student finishes from the teacher's own states, the hand-back moving a point
+earlier as it does (``SymmetricPPO``). Each is reported once passed: the ledge's catch (both hands
+gripping) and a knee over its top after it (``LedgeActor.drive_points``); a foot on the double wall
+run's first wall and on its second (its on-wall waypoints passed); off the roll's tower, touched down
+on its landing, rolled (``RollActor.drive_points``). procedural_0.0.38 caught every ledge and stalled
+at the lip, knees under it, while from the climb's own stage poses on the top it finished 93-97%;
+it planted on both walls and fell short of the landing off the second."""
+
+WALL_DRIVE_POINTS = ("wall_a", "wall_b")
+"""``DRIVE_POINTS``' names for a module's on-wall waypoints passed, in order."""
 
 DEFAULT_CAMERA_CONFIG = {
     "trackbodyid": 1,
@@ -51,6 +72,18 @@ def mean_curriculum_state(states, step: float = 0.0) -> float | dict[str, float]
     return snap(float(np.mean(states)))
 
 
+def _rms_any_heading(targets: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """``_rms`` of each of ``targets`` (poses, points, 3) from ``points`` (points, 3), both about their
+    own root's place, with each pose turned about the vertical to fit the points best (the 2-D
+    Procrustes angle of their horizontal parts): a pose matched in whatever heading the robot has."""
+    a, b = targets[..., :2], points[None, :, :2]
+    angle = np.arctan2(np.sum(a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0], axis=-1),
+                       np.sum(a[..., 0] * b[..., 0] + a[..., 1] * b[..., 1], axis=-1))[:, None]
+    cos, sin = np.cos(angle), np.sin(angle)
+    turned = np.stack([cos * a[..., 0] - sin * a[..., 1], sin * a[..., 0] + cos * a[..., 1], targets[..., 2]], axis=-1)
+    return _rms(turned, points[None])
+
+
 def _rms(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Root mean square distance between point sets along their last two axes."""
     return np.sqrt(np.mean(np.sum((a - b) ** 2, axis=-1), axis=-1))
@@ -66,6 +99,9 @@ class ParkourEnv(gym.Env):
     """
 
     metadata = {"render_modes": ["human", "rgb_array", "depth_array"], "render_fps": 66}
+    _course_fall: CourseFall | None = None
+    """This episode's start down at one of Procedural's falls (``EventCfg.course_fall_share``), its
+    course built for it (``_build_world``), or None."""
 
     def __init__(
         self,
@@ -117,7 +153,7 @@ class ParkourEnv(gym.Env):
         self._skill_results: dict[str, deque] = {}
         if terrain.per_skill_difficulty:
             skills = terrain.params.get("skills", DEFAULT_SKILLS)
-            self._skill_difficulty = {skill: self._clip_difficulty(terrain.difficulty) for skill in skills}
+            self._skill_difficulty = {skill: self._skill_level(skill, terrain.difficulty) for skill in skills}
             self._skill_results = {skill: deque(maxlen=terrain.skill_window) for skill in skills}
         # Per skill whose review is drawn by failure, each height band's recent review attempts.
         self._review_results: dict[str, list[deque]] = {
@@ -132,18 +168,34 @@ class ParkourEnv(gym.Env):
             if skill in self.cfg.skill_speed_cap or skill in self.cfg.skill_speed_factor
         ) if self.cfg.skill_speed_curriculum else ()  # uncapped ones (the sprints) without a ceiling
         self._skill_speed: dict[str, float] = {}
+        self._course_speeds: dict[int, float] = {}  # course_speed_range's, by module (_course_module_speeds)
         self._speed_results = {skill: deque(maxlen=terrain.skill_window) for skill in self._speed_skills}
         self._module_covered: dict[int, list[float]] = {}  # this episode's covered and asked speed per module
+        self._exit_waypoints: set[int] = set()  # module exits at module_exit_speed (_sprint_exits)
         self._module_results: list[tuple[str, bool, str, bool | None]] = []
+        self._modules_recorded: list[tuple[str, bool]] = []  # since the last info (info["modules_recorded"])
         self._climb_starts = ClimbStarts()  # this worker's saved mid-climb states, kept across courses
+        self._course_falls = course_falls() if self.cfg.events.course_fall_share else ()
+        # Per module, its last course falls got up from or not (course_fall_by_failure), from its first.
+        self._course_fall_results: dict[str, deque] = {}
+        if self.cfg.events.course_fall_share and not self._course_falls:
+            import warnings
+            warnings.warn("EventCfg.course_fall_share without g1_parkour/course_falls.npz "
+                          "(scripts/make_fall_starts.py --course-falls): no course falls")
         self._climb_saved: dict[str, ClimbState] = {}  # this climb's, by event, until it passes or fails
         # This worker's stage draws (events.climb_stage_share), judged like a skill's level: one per
         # stage set its obstacles may name (events.stage_sets); the first is the task's own.
         self._stage_sets = {name: STAGE_SETS[name] for name in self.cfg.events.stage_sets}
         self._stage_draws = {
             name: ClimbStages(stage_set.start_stages(CLIMB_MOTIONS), window=terrain.skill_window,
-                              promote_rate=terrain.skill_promote_rate, entries=stage_set.entries, focus=stage_set.focus)
+                              promote_rate=terrain.skill_promote_rate, entries=stage_set.entries, focus=stage_set.focus,
+                              focus_share=stage_set.focus_share)
             for name, stage_set in self._stage_sets.items()}
+        # The policy's own arrivals at a stage (StageSet.arrivals), this worker's, kept across
+        # courses, and the stage this episode started from one of, or None.
+        self._arrival_starts: dict[str, ClimbStarts] = {}
+        self._start_arrival: str | None = None
+        self._planted_feet: dict[tuple[str, str, float], tuple[int, float]] = {}  # _planted_foot's cache
         primary = self.cfg.events.stage_sets[0]
         self._stage_set = self._stage_sets[primary]  # the set of the obstacle in play (_activate_stage_set)
         self._climb_stages = self._stage_draws[primary]
@@ -152,10 +204,17 @@ class ParkourEnv(gym.Env):
         # one this episode started from: (key, index), or None.
         self._motion_draws: dict[tuple, ClimbStages] = {}
         self._start_motion: tuple[tuple, int] | None = None
-        # motion_tracking's reference after such a start: (steps from it, joint angles), or None.
-        self._motion_reference: tuple[np.ndarray, np.ndarray] | None = None
+        # motion_tracking's reference after such a start: (steps from it, joint angles, root
+        # orientations), or None.
+        self._motion_reference: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._start_clip = False  # this episode started along a stage set's reference clip (StageSet.clip)
+        self._start_turn: float | None = None  # that start's head angle unwrapped along the clip (ClimbState.turn)
         # The recorded move's actions taught after such a start (_motion_action): (its step, actions), or None.
         self._taught_actions: tuple[int, np.ndarray] | None = None
+        # The get-up's upward pull, a share of the robot's weight (EventCfg.get_up_assist), and this
+        # worker's recent get-ups that anneal it (_update_assist).
+        self._assist = float(self.cfg.events.get_up_assist)
+        self._assist_results: deque[bool] = deque(maxlen=terrain.skill_window)
         if terrain.per_skill_difficulty:
             self.set_difficulty({**self._skill_difficulty, **(terrain.skill_difficulty or {})})
         self._episode_credited = False
@@ -211,6 +270,14 @@ class ParkourEnv(gym.Env):
                               preview_range=terrain_cfg.skill_preview_range)
                 if self._review_results:
                     params["review_weights"] = self._review_weights()
+        if self._course_fall is not None:  # one module like the one it fell on, at the level it fell at
+            fall = self._course_fall
+            # A fall on the start pad (a sprint start's, 2026-12-15) lies on the pad, a plain run after it.
+            skill = self.COURSE_FALL_PAD_MODULE if fall.skill == START_PAD else fall.skill
+            params = {key: value for key, value in params.items() if key not in (
+                "trailing_skills", "review_share", "review_shares", "review_weights", "preview_share", "preview_range")}
+            params.update(skills=(skill,), skill_weights={skill: 1.0}, num_modules=1, num_modules_growth=0,
+                          skill_difficulty={**params.get("skill_difficulty", {}), skill: fall.level})
         self.terrain = build_terrain(
             terrain_cfg.kind,
             rng,
@@ -230,8 +297,20 @@ class ParkourEnv(gym.Env):
         )
 
         self.model = mujoco.MjModel.from_xml_path(str(xml_path))
+        for name, (low, high) in self.cfg.joint_range.items():  # the task's own body (ParkourEnvCfg.joint_range)
+            self.model.jnt_range[self.model.joint(name).id] = np.radians((low, high))
+        for j in range(self.model.njnt):  # and its springs (ParkourEnvCfg.joint_stiffness)
+            name = self.model.joint(j).name
+            spring = next((v for k, v in self.cfg.joint_stiffness.items() if name == k or name.endswith("_" + k)), None)
+            if spring is not None:
+                self.model.jnt_stiffness[j] = spring
         self.data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, self.data)
+        self._start_block_ids = [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, name) for name in START_BLOCKS]
+        self._start_block_mocap = [int(self.model.body_mocapid[self.model.geom_bodyid[g]]) for g in self._start_block_ids]
+        # Placed, never simulated, so no mass to randomise; left out, they leave every draw after
+        # them as it was before they had bodies.
+        self._randomized_body_ids = np.setdiff1d(np.arange(self.model.nbody), self.model.geom_bodyid[self._start_block_ids])
         ceilings = [box for box in self.terrain.boxes if box.ceiling]
         ceilings += [geom for body in self.terrain.bodies for geom in body.geoms if geom.ceiling and not geom.visual]
         self._ceiling_geom_ids = frozenset(  # moving ones too, such as an open vent grille
@@ -241,7 +320,18 @@ class ParkourEnv(gym.Env):
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, box.name)
             for box in self.terrain.boxes if box.wall
         )
+        self._curve_geom_ids = frozenset(  # a vertical ramp's curve (_curve_plant)
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, box.name)
+            for box in self.terrain.boxes if box.name.startswith(VERTICAL_RAMP_CURVE)
+        )
 
+        # The reward settings by module skill (ParkourEnvCfg.skill_rewards), switched by reward_cfg.
+        self._skill_reward_cfgs = {
+            skill: replace(self.cfg.reward, **{key: tuple(value) if isinstance(value, list) else value
+                                               for key, value in overrides.items()})
+            for skill, overrides in self.cfg.skill_rewards.items() if overrides
+        }
+        self._reward_cfg = None  # a skill's own settings while on its module, else None: cfg.reward
         self._nominal = {
             "geom_friction": self.model.geom_friction.copy(),
             "body_mass": self.model.body_mass.copy(),
@@ -299,6 +389,7 @@ class ParkourEnv(gym.Env):
         ]
         self._pose_data = mujoco.MjData(self.model)  # the stage poses' kinematics, off the live state
         self._motion_fit: dict[tuple, list[ClimbState]] = {}  # _motion_states', by (stage, made for, ledge)
+        self._clips: dict[tuple, list[tuple[str, ClimbState]]] = {}  # _clip's, by (skill, made for)
         self._pose_order: tuple[str, ...] = self._stage_set.order  # the stages this climb passes (StageSet.path)
 
         self._ctrl_range = self.model.actuator_ctrlrange.copy()
@@ -316,7 +407,8 @@ class ParkourEnv(gym.Env):
                        * self.actuator_factors(self.robot.pd_stiffness_scale))
         self._pd_kd = self.robot.pd_damping_ratio * self._pd_kp
         # Raise torque ceilings only after the gains: stiffness set apart, more headroom.
-        ceiling = self.actuator_factors(self.robot.torque_ceiling_scale)
+        ceiling = (self.actuator_factors(self.robot.torque_ceiling_scale)
+                   * self.actuator_factors(self.cfg.joint_torque_scale))
         self.model.actuator_gear[:, 0] *= ceiling
         self._nominal["actuator_gear"][:, 0] *= ceiling
         # The robot's own joints below its free root, in qpos order. Terrain modules with moving
@@ -336,6 +428,7 @@ class ParkourEnv(gym.Env):
         self._robot_geom_ids = frozenset(
             g for g in range(self.model.ngeom) if self.model.body_rootid[self.model.geom_bodyid[g]] == robot_tree
         )
+        self._non_foot_geom_ids = frozenset(self._robot_geom_ids - set().union(*self._foot_geom_ids))
         if any(self.model.jnt_type[j] != mujoco.mjtJoint.mjJNT_HINGE for j in self._robot_joint_ids):
             raise RuntimeError("the robot's joints below its root must be hinges")
         self._robot_qpos_adr = self.model.jnt_qposadr[self._robot_joint_ids].astype(int)
@@ -344,8 +437,13 @@ class ParkourEnv(gym.Env):
             part in mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, j) for part in parts)], dtype=int)
             for group, parts in self.JOINT_GROUPS.items()}
         """Each ``JOINT_GROUPS`` group's joints, as indices into the robot's (``_joint_reach``)."""
+        self._stride_cycle = self._build_stride_cycle()
+        self._right_foot = next((i for i, name in enumerate(self.robot.foot_bodies) if "right" in name), 0)
         self._push_actuators = [np.array([self.model.actuator(name).id for name in names], dtype=int)
                                 for names in self.robot.push_actuators]
+        self._arm_actuators = np.array([i for i in range(self.model.nu) if any(
+            part in self.model.actuator(i).name for part in self.JOINT_GROUPS["arms"])], dtype=int)
+        """The shoulder and elbow motors (``JOINT_GROUPS``' arms), whose effort ``_grip_arm_use`` measures."""
         self._joint_targets_cache: dict[tuple[str, str, str], np.ndarray] = {}
         robot_qpos = set(range(7)) | set(self._robot_qpos_adr.tolist())
         robot_dofs = set(range(6)) | set(self._robot_dof_adr.tolist())
@@ -409,14 +507,23 @@ class ParkourEnv(gym.Env):
         self._steps_since_ceiling = 10**9
         self._steps_since_low_ceiling = 10**9
         self._climbing = False  # an actor relaxes posture this step (a ledge climb)
+        self._reset_get_up()
         self._height_floor = self.robot.healthy_height_range[0] * self.cfg.termination.bad_height_scale
         self._orientation_limit = self.cfg.termination.orientation_limit
         self._best_distance = float("inf")
         self._feet_air_time = np.zeros(len(self._foot_body_ids))
         self._feet_contact_time = np.zeros(len(self._foot_body_ids))
         self._feet_in_contact = np.zeros(len(self._foot_body_ids), dtype=bool)
+        self._touchdowns = np.zeros(0, dtype=int)
+        self._plant_speed = 0.0  # this step's wall plant score (_plant_speed_score), paid once
+        self._touchdowns_paid: set[str] = set()  # stages touchdown_reach has paid this episode
         self._last_touchdown_foot = -1
         self._last_step_length = np.full(len(self._foot_body_ids), np.nan)
+        self._touchdown_time = np.full(len(self._foot_body_ids), -np.inf)  # s, each foot's last landing
+        self._liftoff_time = np.full(len(self._foot_body_ids), -np.inf)  # s, and its last lift-off
+        self._stance_time, self._flight_time = self.STRIDE_STANCE, self.STRIDE_FLIGHT  # the last ones' (_stride_reference)
+        self._step_now: float | None = None  # this step's alternating step length, if a foot landed one
+        self._gait = dict.fromkeys(self.GAIT_STATS, 0.0)
         self._next_push_step = -1
         self._pending_push = np.zeros(2)
         self._last_push: tuple[int, np.ndarray] | None = None
@@ -469,10 +576,13 @@ class ParkourEnv(gym.Env):
         super().reset(seed=seed)
         rng = self.np_random
 
+        fall = self._draw_course_fall(rng, options)
+        course_changed = fall is not None or self._course_fall is not None  # built for a fall, or to be
+        self._course_fall = fall
         resample = self.cfg.terrain.resample_every_n_resets
         if (self._reset_count == 0 and seed is not None) or (
             self._reset_count > 0 and resample and self._reset_count % resample == 0
-        ) or self.terrain.difficulty != self._difficulty or self._built_skill_difficulty != self._skill_difficulty:
+        ) or self.terrain.difficulty != self._difficulty or self._built_skill_difficulty != self._skill_difficulty or course_changed:
             if self.cfg.terrain.kind == "flat" and self.terrain.difficulty == self._difficulty:
                 self.terrain = build_terrain("flat", rng, difficulty=self._difficulty,
                                              **self.cfg.terrain.params)
@@ -482,8 +592,9 @@ class ParkourEnv(gym.Env):
             else:
                 self._build_world(rng)
         self._reset_count += 1
+        self._park_start_blocks()  # the last set's blocks out of this start's way
 
-        mdp.randomize_model(self.model, rng, self.cfg.events, self._nominal)
+        mdp.randomize_model(self.model, rng, self.cfg.events, self._nominal, self._randomized_body_ids)
 
         events = self.cfg.events
         qpos = self._init_qpos.copy()
@@ -497,12 +608,32 @@ class ParkourEnv(gym.Env):
 
         start_index = 0
         climb: ClimbState | None = None
-        staged = self._draw_stage_start(rng, options)
+        # Each module's course speed before any stage start is placed, so a start in stride or on
+        # a run-up's arc moves at the speed its targets will ask (``_module_speed``). Drawn from a
+        # stream of its own (a jump ahead of ``rng``, which it leaves as it was), so every other
+        # draw of a seeded reset replays as before.
+        self._speed_rng = np.random.Generator(rng.bit_generator.jumped())
+        self._course_speeds = self._course_module_speeds(self._speed_rng) if self.cfg.course_speed_range is not None else {}
+        staged = None if fall is not None else self._draw_stage_start(rng, options)
+        start_pose = None if fall is not None else self._draw_start_pose(rng, options, staged)
         self._start_stage = None
         self._start_motion = None
+        self._start_arrival = None
         self._motion_reference = None
+        self._start_clip, self._start_turn = False, None
         self._taught_actions = None
-        if events.reset_along_course and len(self._waypoints) > 2:
+        self._start_pose = None
+        self._start_rise_time = None  # when a start pose's robot first stood (start_risen)
+        self._start_x_1s = None  # metres along x it covered in its first second (start_x_1s)
+        self._start_steps = []  # the drive's counted steps, metres (start_step_length, start_step_rate)
+        if fall is not None:  # down where Procedural fell, on a module like that one
+            start_index = self._course_fall_waypoint(fall)
+            qpos[0:3] = self._waypoints[start_index] + fall.offset
+            qpos[3:7] = fall.qpos[:4]
+            qpos[self._robot_qpos_adr] = fall.qpos[4:]
+            qvel[0:6] = fall.qvel[:6]
+            qvel[self._robot_dof_adr] = fall.qvel[6:]
+        elif events.reset_along_course and len(self._waypoints) > 2:
             start_index = int(rng.integers(0, len(self._waypoints) - 1))
             target = self._waypoints[start_index]
             qpos[0:3] = (target[0], target[1], target[2] + self.robot.spawn_height)
@@ -512,6 +643,10 @@ class ParkourEnv(gym.Env):
             ledge = self._staged_for(start_index)
             self._stage_set = self._stage_sets[ledge.stage_set]
             climb = self._stage_pose(self._start_stage, ledge.rise, rng, ledge)
+        elif start_pose is not None:  # on the course's start, a sprinter's set or in stride
+            self._start_pose, ledge = start_pose, None
+            climb = {**START_POSES, **STRIDE_POSES}[self._start_pose]
+            climb = self._mirror_pose(climb) if rng.random() < 0.5 else climb
         elif (events.module_start_share and self.cfg.terrain.curriculum and self.terrain.practice_starts
               and rng.random() < events.module_start_share):
             start_index, spawn = self.terrain.practice_starts[int(rng.integers(len(self.terrain.practice_starts)))]
@@ -520,7 +655,8 @@ class ParkourEnv(gym.Env):
             if ledge is not None and events.climb_start_share and rng.random() < events.climb_start_share:
                 climb = self._climb_starts.sample(rng, ledge.rise)
         if climb is not None:  # mid-climb, as an earlier climb on a ledge this high was
-            qpos[0:3] = climb.offset + (ledge.riser_x, ledge.y, ledge.top_z)
+            qpos[0:3] = climb.offset + ((ledge.riser_x, ledge.y, ledge.top_z) if ledge is not None
+                                        else self.terrain.spawn_pos)
             if self._start_stage is not None and self._stage_set.starts_ahead:
                 # Aimed at the obstacle's first waypoint ahead of the pose: the wall run's landing
                 # starts past its wall waypoint, not run back to it.
@@ -531,6 +667,9 @@ class ParkourEnv(gym.Env):
             qpos[self._robot_qpos_adr] = climb.qpos[4:]
             qvel[0:6] = climb.qvel[:6]
             qvel[self._robot_dof_adr] = climb.qvel[6:]
+            if self._start_pose is not None:  # domain randomization: never quite the same crouch
+                self._jitter_pose(qpos, rng, events.start_pose_joint_noise, events.start_pose_yaw_range,
+                                  events.start_pose_lateral_range, lift=True)
             if self._start_stage is not None:  # jittered like any start, not the same pose every time
                 self._jitter_stage_pose(qpos, noise, rng)
                 # Not a recorded state's, whose speeds are the move's own; a ladder's rung is a
@@ -539,7 +678,7 @@ class ParkourEnv(gym.Env):
                 if ((self._start_motion is None or laddered) and np.any(climb.qvel[:3])
                         and events.stage_velocity_noise):
                     qvel[0:3] += rng.uniform(-events.stage_velocity_noise, events.stage_velocity_noise, 3)
-        elif events.reset_yaw_range:
+        elif events.reset_yaw_range and fall is None:
             yaw = rng.uniform(-events.reset_yaw_range, events.reset_yaw_range)
             qpos[3:7] = (np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2))
 
@@ -557,7 +696,16 @@ class ParkourEnv(gym.Env):
                 actor.open_pit(self, actor is pit)
             actor.reset(self)
         mujoco.mj_forward(self.model, self.data)
-        if climb is None:
+        if self._start_clip:  # a clip's in-between pose, never placed by hand: out of the floor
+            self._lift_clear()
+        self._start_blocks = self._place_start_blocks(rng) if self._start_pose in START_POSES else self._park_start_blocks()
+        if fall is not None:
+            lift = self._lift_clear()  # this module's surface is not quite the one it fell on
+            tries = (options or {}).get("course_fall_tries", 1)
+            if lift > self.COURSE_FALL_MAX_LIFT and tries < self.COURSE_FALL_TRIES:
+                # A block or a far edge where it lay: another build of the module, not a drop from on high.
+                return self.reset(options={**(options or {}), "course_fall": fall, "course_fall_tries": tries + 1})
+        elif climb is None:
             self._settle_feet_on_ground()
         elif self._start_stage in self._stage_set.planted:  # the take-off's push has the floor under it
             # Any obstacle's (a step's, the wall run's); a ledge's only until 2026-11-19, so the
@@ -571,12 +719,16 @@ class ParkourEnv(gym.Env):
                 # grip's first look at them. A still one grips on its first step as before.
                 ledge.grip_where_resting(self)
         self._climb_saved = {}
+        # A run from the course plants once on a vertical ramp's curve; a start on it (a stage) has.
+        self._curve_plant_open = bool(self._curve_geom_ids) and self._start_stage is None
 
         self._target_index = start_index
         self._start_target_index = start_index
         self._vertical_debt = 0.0
         self._ratchet_best = None  # ledge_ratchet's best (height, distance, knee) on this on-top waypoint
+        self._foot_best = None  # ledge_foot's best height of the higher foot while gripping, on this waypoint
         self._knee_up_best = None  # the episode's best _knee_up (logged as knee_up), with ledge_knee
+        self._foot_up_best = None  # the episode's best _foot_up while gripping (logged as foot_up), with ledge_foot
         self._ratchets_open = 0  # how many of them are short of their goals (ledge_forfeit)
         self._height_stall = None  # steps at the wall without a new best height or pose score (climb_stall_steps)
         self._reach_distance = None  # the hands' summed distance to a leap's lip last step (ledge_reach)
@@ -594,9 +746,12 @@ class ParkourEnv(gym.Env):
         self._reset_pose_score(self._pose_order.index(self._start_stage) if self._start_stage else -1)
         self._pose_targets_cache: dict[tuple[int, tuple[str, ...]], np.ndarray] = {}
         self._module_results = []
+        self._modules_recorded = []
         self._module_covered = {}
+        self._curve_plant_speeds: dict[int, float] = {}  # module: forward speed at its curve plant (_at_speed)
         self._episode_credited = False
         self._zero_command = False
+        self._exit_waypoints = set()
         if self.cfg.command_speed_range is not None:
             shift = self.cfg.command_speed_difficulty_shift * float(np.clip(self.terrain.difficulty, 0.0, 1.0))
             low, high = self.cfg.command_speed_range
@@ -607,9 +762,14 @@ class ParkourEnv(gym.Env):
                 boost = self.terrain.waypoint_speed_boost
                 if len(boost) == len(self._waypoint_speeds):
                     self._waypoint_speeds += boost  # a module's sprint, such as a run
+            if self.cfg.course_speed_range is not None:  # in place of all of the above
+                self._waypoint_speeds = self._course_speed_draw(self._speed_rng)
+            self._sprint_exits(rng)  # the pads' sprints (Procedural's 5 m/s finish) over either
             if self.cfg.zero_command_prob and rng.random() < self.cfg.zero_command_prob:
                 self._waypoint_speeds[:] = 0.0
                 self._zero_command = True
+        if self._start_pose in STRIDE_POSES:
+            self._start_in_stride()
         self._spawn_xy = self.data.qpos[0:2].copy()
         self._entry_speeds = self._profile_entry_speeds()
         self._velocity_error_sum = 0.0
@@ -633,22 +793,94 @@ class ParkourEnv(gym.Env):
         self._steps_since_ceiling = 10**9
         self._steps_since_low_ceiling = 10**9
         self._climbing = False  # an actor relaxes posture this step (a ledge climb)
+        self._reset_get_up()
         self._height_floor = self.robot.healthy_height_range[0] * self.cfg.termination.bad_height_scale
         self._orientation_limit = self.cfg.termination.orientation_limit
         self._feet_air_time[:] = 0.0
         self._feet_contact_time[:] = 0.0
         self._feet_in_contact[:] = False
+        self._touchdowns = np.zeros(0, dtype=int)
+        self._plant_speed = 0.0
+        self._touchdowns_paid = set()
         self._last_touchdown_foot = -1
         self._last_step_length[:] = np.nan
+        self._touchdown_time[:] = -np.inf
+        self._liftoff_time[:] = -np.inf
+        self._stance_time, self._flight_time = self.STRIDE_STANCE, self.STRIDE_FLIGHT
+        self._step_now = None
+        self._gait = dict.fromkeys(self.GAIT_STATS, 0.0)
         self._last_push = None
         if self.cfg.events.push_robot:
             self._next_push_step, self._pending_push = mdp.schedule_push(
                 rng, self.cfg.events, 0, self.terrain.difficulty,
             )
         self._episode_terms = {}
+        if fall is not None:
+            self._fall_down()  # getting up, as Procedural's get-up does
 
+        self._update_reward_cfg()
         obs = self._compute_observation()
         return obs, self._info(reward_terms={})
+
+    def _draw_course_fall(self, rng: np.random.Generator, options: dict | None) -> CourseFall | None:
+        """This reset's start at one of Procedural's falls (``EventCfg.course_fall_share``), drawn
+        evenly, so modules come as often as Procedural falls on them, or with ``course_fall_by_failure``
+        a module by its recent failures (``_course_fall_weights``) and one of its falls; none with a
+        stage start asked for. ``options["course_fall"]`` is one to start from again (``COURSE_FALL_TRIES``)."""
+        if (options or {}).get("course_fall") is not None:
+            return options["course_fall"]
+        if not self._course_falls or (options or {}).get("climb_stage") or (options or {}).get("start_pose"):
+            return None
+        if rng.random() >= self.cfg.events.course_fall_share:
+            return None
+        if self.cfg.events.course_fall_by_failure:
+            weights = self._course_fall_weights()
+            skills = list(weights)
+            p = np.array([weights[skill] for skill in skills])
+            skill = skills[int(rng.choice(len(skills), p=p / p.sum()))]
+            mine = [fall for fall in self._course_falls if fall.skill == skill]
+            return mine[int(rng.integers(len(mine)))]
+        return self._course_falls[int(rng.integers(len(self._course_falls)))]
+
+    def _course_fall_weights(self) -> dict[str, float]:
+        """Per module of the course falls, its draw weight (``EventCfg.course_fall_by_failure``):
+        ``REVIEW_FLOOR`` plus the failure rate of its recent course falls (``failure_rate``; none yet
+        counts as half failed), as the ledge review weighs its bands."""
+        return {skill: self.REVIEW_FLOOR + failure_rate(self._course_fall_results.get(skill, ()))
+                for skill in dict.fromkeys(fall.skill for fall in self._course_falls)}
+
+    COURSE_FALL_PAD_MODULE = "run"
+    """The module built after the start pad for a course fall that lay on the pad (``START_PAD``):
+    procedural_0.0.35 fell 130 of 793 times there, in its sprint start (2026-12-15)."""
+
+    def _course_fall_waypoint(self, fall: CourseFall) -> int:
+        """The waypoint a course fall was making for, on the course built for it: its module's
+        ``fall.waypoint``-th (its last if this one has fewer)."""
+        module = self.terrain.modules.index(fall.skill)
+        indices = np.flatnonzero(self.terrain.waypoint_modules == module)
+        return int(indices[min(fall.waypoint, len(indices) - 1)])
+
+    LIFT_CLEARANCE = 0.003
+    """Metres a course fall is lifted over the deepest penetration of the surface (``_lift_clear``)."""
+    COURSE_FALL_MAX_LIFT = 0.1
+    """Metres of lift (``_lift_clear``) over which a course fall's module is built again, up to
+    ``COURSE_FALL_TRIES`` builds in all: of Procedural's 377 recorded falls (2026-12-03) the median
+    lift was 8 mm, but 59 needed over 0.1 m and 20 over 0.3 m, up to 1.2 m (a rubble block, a gap's
+    far edge, a water tank's wall built where the robot lay): a drop from on high, not its fall."""
+    COURSE_FALL_TRIES = 3
+
+    def _lift_clear(self) -> float:
+        """Lift the robot until no part of it is inside the terrain: a fall's state on a module built
+        anew, its steps and edges a little elsewhere. The metres it rose."""
+        start = float(self.data.qpos[2])
+        for _ in range(5):
+            depths = [c.dist for c in self.data.contact[:self.data.ncon]
+                      if (c.geom1 in self._robot_geom_ids) != (c.geom2 in self._robot_geom_ids)]
+            if not depths or min(depths) >= 0.0:
+                break
+            self.data.qpos[2] += self.LIFT_CLEARANCE - min(depths)
+            mujoco.mj_forward(self.model, self.data)
+        return float(self.data.qpos[2]) - start
 
     PLANT_CLEARANCE = -0.002
     """Metres a planted stage start's lowest foot sits over the floor (``StageSet.planted``): 2 mm
@@ -708,12 +940,15 @@ class ParkourEnv(gym.Env):
         return contacts
 
     def _stumbling(self) -> bool:
-        """Whether a foot or shin is pressing on a near-vertical terrain face."""
+        """Whether a foot or shin is pressing on a near-vertical terrain face (a starting block's
+        is pushed on, not tripped over)."""
         groups = self.model.geom_group
         for contact in self.data.contact[: self.data.ncon]:
             if abs(contact.frame[2]) > SUPPORT_NORMAL_Z:
                 continue
             g1, g2 = int(contact.geom1), int(contact.geom2)
+            if g1 in self._start_block_ids or g2 in self._start_block_ids:
+                continue
             if (g1 in self._leg_geom_ids and groups[g2] == 1) or (g2 in self._leg_geom_ids and groups[g1] == 1):
                 return True
         return False
@@ -734,7 +969,7 @@ class ParkourEnv(gym.Env):
         eight points ``feet_edge_margin`` around the centre; a step up beside the foot, a seam
         between flush platforms or a gentle slope is not an edge.
         """
-        reward = self.cfg.reward
+        reward = self.reward_cfg
         groups = self.model.geom_group
         count = 0
         for geom_ids in self._foot_geom_ids:
@@ -759,22 +994,34 @@ class ParkourEnv(gym.Env):
         return count
 
     def _update_gait_state(self, travel_direction: np.ndarray | None = None,
-                           command_speed: float = 0.0) -> tuple[float, float, float, float]:
+                           command_speed: float = 0.0, own_speed: float = 0.0) -> tuple[float, float, float, float]:
         """Advance per-foot swing/stance clocks; return (single-stance mode time, step-ahead, slide speed,
         step asymmetry).
 
         Steps are measured along ``travel_direction`` (unit vector toward the active waypoint), or the
-        torso heading when none is given. Measuring on the torso heading let a gallop turn its body
+        torso heading when none is given. ``own_speed`` (m/s toward the waypoint) sets the step's
+        margin in place of the command under ``RewardCfg.feet_step_ahead_own_speed``. Measuring on the torso heading let a gallop turn its body
         so the trailing foot's catch-up step projects to roughly zero instead of landing behind.
         """
         in_contact = self._foot_contacts()
         touchdown = np.flatnonzero(in_contact & ~self._feet_in_contact)
+        self._touchdowns = touchdown  # this step's, for _save_arrival
+        now = self._step_count * self.dt
+        for foot in np.flatnonzero(self._feet_in_contact & ~in_contact):  # lift-offs: the stance just ended
+            if np.isfinite(self._touchdown_time[foot]):
+                self._stance_time = float(np.clip(now - self._touchdown_time[foot], *self.STRIDE_TIME_RANGE))
+            self._liftoff_time[foot] = now
+        if len(touchdown) and not self._feet_in_contact.any() and np.isfinite(self._liftoff_time.max()):
+            self._flight_time = float(np.clip(now - self._liftoff_time.max(), *self.STRIDE_TIME_RANGE))  # the float just ended
+        step_time = now - self._touchdown_time[1 - int(touchdown[0])] if len(touchdown) == 1 and len(self._foot_body_ids) == 2 else np.inf
+        self._touchdown_time[touchdown] = now
+        self._step_now = None
         self._feet_in_contact = in_contact
         self._feet_contact_time = np.where(in_contact, self._feet_contact_time + self.dt, 0.0)
         self._feet_air_time = np.where(in_contact, 0.0, self._feet_air_time + self.dt)
         mode_time = np.where(in_contact, self._feet_contact_time, self._feet_air_time)
         single_stance = int(in_contact.sum()) == 1
-        flight = not in_contact.any() and command_speed >= self.cfg.reward.feet_air_time_flight_speed
+        flight = not in_contact.any() and command_speed >= self.reward_cfg.feet_air_time_flight_speed
         air_time_reward = float(np.min(mode_time)) if single_stance or flight else 0.0
         step_ahead = 0.0
         step_asymmetry = 0.0
@@ -784,9 +1031,17 @@ class ParkourEnv(gym.Env):
                 direction = mdp.quat_to_mat(self.root_quat)[:2, 0] if travel_direction is None else travel_direction
                 offset = self.data.xpos[self._foot_body_ids[foot], :2] - self.data.xpos[self._foot_body_ids[1 - foot], :2]
                 step = float(direction @ offset)
-                reward = self.cfg.reward
-                margin = max(reward.feet_step_ahead_margin, reward.feet_step_ahead_margin_time * command_speed)
+                reward = self.reward_cfg
+                margin_speed = own_speed if reward.feet_step_ahead_own_speed else command_speed
+                margin = max(reward.feet_step_ahead_margin, reward.feet_step_ahead_margin_time * margin_speed)
                 step_ahead = float(np.clip(step / margin, -1.0, 1.0))
+                driving = self._start_driving()
+                period = reward.feet_step_ahead_period or (reward.feet_step_ahead_start_period if driving else 0.0)
+                if period:  # paid for the time the step took (RewardCfg.feet_step_ahead_period)
+                    step_ahead *= min(step_time, period) / period
+                if driving:
+                    self._start_steps.append(step)
+                self._step_now = step
                 if np.isfinite(self._last_step_length[1 - foot]):
                     step_asymmetry = abs(step - self._last_step_length[1 - foot])
                 self._last_step_length[foot] = step
@@ -799,7 +1054,122 @@ class ParkourEnv(gym.Env):
                 slide += float(np.linalg.norm(velocity[3:5]))
         return air_time_reward, step_ahead, slide, step_asymmetry
 
+    STRIDE_STANCE = 0.11
+    STRIDE_FLIGHT = 0.14
+    """Seconds a stance and a float are taken to last until the episode's first of each is timed
+    (``_stride_reference``): the stride poses' own, a 4 Hz step (``make_climb_keyframes.RUN_TIMES``)."""
+    STRIDE_TIME_RANGE = (0.03, 0.4)
+    """Seconds a timed stance or float is held within: a foot that stood still for a while (a
+    start, a stop) does not stretch the next stride's poses over seconds."""
+    GAIT_STATS = ("steps", "touchdowns", "step_sum", "step_count", "flight", "arms", "legs", "scored")
+
+    def _build_stride_cycle(self) -> np.ndarray:
+        """The stride's poses round a whole stride (``climb_starts.STRIDE_ORDER``, then mirrored for
+        the left foot's half): (8, the robot's joints + 1), the last column the torso's forward
+        lean (rad)."""
+        mirror = symmetry.hinge_mirror(self.model, self._robot_joint_ids)
+        rows = []
+        for mirrored in (False, True):
+            for name in STRIDE_ORDER:
+                pose = STRIDE_POSES[name]
+                joints = mirror(pose.qpos[4:]) if mirrored else pose.qpos[4:]
+                rows.append(np.append(joints, self._lean(pose.qpos[:4])))
+        return np.array(rows)
+
+    @staticmethod
+    def _lean(quat: np.ndarray) -> float:
+        """The torso's forward lean (rad, nose down positive) of a root orientation."""
+        return float(np.arcsin(np.clip(-mdp.quat_to_mat(quat)[2, 0], -1.0, 1.0)))
+
+    def _stride_reference(self) -> np.ndarray | None:
+        """The stride's pose at this moment of the gait (``_build_stride_cycle``'s row, interpolated),
+        or None with both feet down or none timed yet. On one foot: from its contact through mid
+        stance to its toe-off over the last stance's duration; in the air: from the last foot's
+        toe-off through the float to the other foot's contact over the last float's. Each held at
+        its end if the stance or float runs long."""
+        now = self._step_count * self.dt
+        contact = self._feet_in_contact
+        if contact.sum() == 1:
+            foot = int(np.flatnonzero(contact)[0])
+            start, since, span = 0.0, now - self._touchdown_time[foot], self._stance_time
+        elif not contact.any() and len(contact) == 2:
+            foot = int(np.argmax(self._liftoff_time))
+            start, since, span = 2.0, now - self._liftoff_time[foot], self._flight_time
+        else:
+            return None
+        if not np.isfinite(since):
+            return None
+        where = (0 if foot == self._right_foot else 4) + start + 2.0 * min(since / span, 1.0)
+        low = int(np.floor(where))
+        share = where - low
+        cycle = self._stride_cycle
+        return (1.0 - share) * cycle[low % len(cycle)] + share * cycle[(low + 1) % len(cycle)]
+
+    def _stride_step(self, speed: float, supported: bool, speed_toward: float = np.inf) -> tuple[float, float]:
+        """``run_arm_pose``'s and ``run_leg_pose``'s scores this step (``exp(-(rms / sigma)^2)`` of the
+        arms' and of the legs' and lean's distance from ``_stride_reference``, the lean weighted
+        ``run_pose_lean_weight``), 0 under ``run_pose_min_speed``, out of a healthy pose, with no
+        stride or running slower than ``run_pose_min_speed_share`` of the command (``speed_toward``,
+        m/s); and the episode's gait statistics running at that speed (``_info``'s ``gait_*``,
+        scored whatever the robot's own speed). Slower than that share, the legs' score is the
+        acceleration's drive lean instead (``_drive_lean_score``) under ``run_drive_lean``."""
+        reward = self.reward_cfg
+        if speed < reward.run_pose_min_speed or not supported:
+            return 0.0, 0.0
+        gait = self._gait
+        gait["steps"] += 1
+        gait["touchdowns"] += len(self._touchdowns)
+        gait["flight"] += float(not self._feet_in_contact.any())
+        if self._step_now is not None:
+            gait["step_sum"] += self._step_now
+            gait["step_count"] += 1
+        reference = self._stride_reference()
+        driving = bool(reward.run_pose_min_speed_share) and speed_toward < reward.run_pose_min_speed_share * speed
+        drive = (0.0, self._drive_lean_score(speed, speed_toward)) if driving and reward.run_drive_lean else (0.0, 0.0)
+        if reference is None:
+            return drive
+        joints = self.data.qpos[self._robot_qpos_adr]
+        arms, legs = self._joint_groups["arms"], self._joint_groups["stride"]
+        arm_rms = float(np.sqrt(np.mean((joints[arms] - reference[arms]) ** 2)))
+        leg_error = joints[legs] - reference[legs]
+        lean_error = self._lean(self.root_quat) - reference[-1]
+        lean_weight = reward.run_pose_lean_weight
+        leg_rms = float(np.sqrt((np.sum(leg_error ** 2) + lean_weight * lean_error ** 2) / (len(leg_error) + lean_weight)))
+        sigma = reward.run_pose_sigma
+        scores = float(np.exp(-(arm_rms / sigma) ** 2)), float(np.exp(-(leg_rms / sigma) ** 2))
+        gait["arms"] += scores[0]
+        gait["legs"] += scores[1]
+        gait["scored"] += 1
+        return drive if driving else scores
+
+    def _drive_lean_score(self, speed: float, speed_toward: float) -> float:
+        """``run_drive_lean``'s score: ``exp(-(error / run_drive_lean_sigma)^2)`` of the torso's lean
+        from the drive's, ``run_drive_lean`` degrees forward from a standstill, easing linearly to the
+        stride's own (``_stride_cycle``'s) as the robot comes up to ``run_pose_min_speed_share`` of
+        the command ``speed`` (``speed_toward``, m/s toward the waypoint)."""
+        reward = self.reward_cfg
+        share = float(np.clip(speed_toward / (reward.run_pose_min_speed_share * speed), 0.0, 1.0))
+        stride_lean = float(self._stride_cycle[0, -1])
+        target = (1.0 - share) * np.radians(reward.run_drive_lean) + share * stride_lean
+        return float(np.exp(-((self._lean(self.root_quat) - target) / reward.run_drive_lean_sigma) ** 2))
+
+    def _start_in_stride(self) -> None:
+        """An in-stride start (``climb_starts.STRIDE_POSES``): the root moving along its heading at
+        the first module's commanded speed (its speed level), and the start pad asking as much, so
+        the run goes on at speed from the first step instead of being told to slow to the pad's."""
+        owners = self.terrain.waypoint_modules
+        first = next((i for i, owner in enumerate(owners) if owner > 0), None)
+        if first is None or not self._waypoint_speeds.any():
+            speed = self.cfg.base_speed
+        else:
+            speed = float(self._waypoint_speeds[first])
+            self._waypoint_speeds[:first] = np.maximum(self._waypoint_speeds[:first], speed)
+        forward = mdp.quat_to_mat(self.root_quat)[:2, 0]
+        self.data.qvel[0:2] = speed * forward / max(float(np.linalg.norm(forward)), 1e-9)
+        mujoco.mj_forward(self.model, self.data)
+
     def step(self, action: np.ndarray):
+        self._update_reward_cfg()
         action = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
         self._action_buffer.append(action)
         applied = self._action_buffer[0]
@@ -821,8 +1191,8 @@ class ParkourEnv(gym.Env):
         distance_before = self._distance_to_target()
         # vertical_progress: the gap below standing height over the active waypoint, before and
         # after the step at the same target and standing height, as progress measures distance.
-        standing = self._vertical_gap_standing() if self.cfg.reward.vertical_progress else None
-        deadband = self.cfg.reward.vertical_progress_deadband
+        standing = self._vertical_gap_standing() if self.reward_cfg.vertical_progress else None
+        deadband = self.reward_cfg.vertical_progress_deadband
         gap_before = (max(0.0, active_target[2] + standing - self.root_pos[2] - deadband)
                       if standing is not None else 0.0)
         self._apply_action(applied)
@@ -837,7 +1207,9 @@ class ParkourEnv(gym.Env):
             # Drops not yet climbed back: what an ending repays (the gap a higher waypoint opens
             # is never charged, so it is never repaid either).
             self._vertical_debt = max(0.0, self._vertical_debt + gap_after - gap_before)
+        self._wall_planted = False
         reached = self._advance_waypoint()
+        self._curve_plant()
 
         reward, reward_terms, terminated, reason = self._evaluate(
             action, progress, reached, active_target=active_target, target_speed=active_speed,
@@ -845,17 +1217,22 @@ class ParkourEnv(gym.Env):
         )
         if not terminated:
             self._save_climb_states()
+            if len(self._touchdowns):
+                self._save_arrival("touchdown")
         truncated = self._step_count >= self.max_episode_steps
-        if terminated and (reason != "stall" or self.cfg.reward.vertical_refund_on_stall):
+        if (terminated or truncated) and self._course_fall is not None and self.cfg.events.course_fall_by_failure:
+            self._course_fall_results.setdefault(self._course_fall.skill, deque(maxlen=self.cfg.terrain.skill_window)).append(
+                reason == "goal")  # got up or not (course_fall_by_failure)
+        if terminated and (reason != "stall" or self.reward_cfg.vertical_refund_on_stall):
             # An ending repays the drops charged and not climbed back, so a fall nets zero here
             # instead of a second fall penalty (~-50 for a torso dropping to the floor). A timeout
             # is no ending: training bootstraps its value; nor, without vertical_refund_on_stall,
             # is a stall, so letting go of a ledge and waiting it out costs the height let go.
             # A two-sided pose score's slips back from its best are repaid the same way, so an
             # attempt that slipped and fell costs no more than holding still.
-            refunds = {"vertical_progress": self.cfg.reward.vertical_progress * self._vertical_debt / self.dt}
-            if self.cfg.reward.stage_pose_two_sided and self._pose_best is not None:
-                refunds["stage_pose"] = self.cfg.reward.stage_pose * (self._pose_best - self._pose_score)
+            refunds = {"vertical_progress": self.reward_cfg.vertical_progress * self._vertical_debt / self.dt}
+            if self.reward_cfg.stage_pose_two_sided and self._pose_best is not None:
+                refunds["stage_pose"] = self.reward_cfg.stage_pose * (self._pose_best - self._pose_score)
             for key, refund in refunds.items():
                 if refund:
                     reward_terms[key] = reward_terms.get(key, 0.0) + refund
@@ -1305,12 +1682,12 @@ class ParkourEnv(gym.Env):
         """``body_impact``'s excess: over ``body_impact_threshold``, the robot's bodies other than
         the feet."""
         feet = set().union(*self._foot_geom_ids)
-        return self._impact_excess(self._robot_geom_ids - feet, self.cfg.reward.body_impact_threshold)
+        return self._impact_excess(self._robot_geom_ids - feet, self.reward_cfg.body_impact_threshold)
 
     def _foot_wall_impact_excess(self) -> float:
         """``foot_wall_impact``'s excess: over ``foot_wall_impact_threshold``, the feet on faces."""
         feet = set().union(*self._foot_geom_ids)
-        return self._impact_excess(feet, self.cfg.reward.foot_wall_impact_threshold, faces_only=True)
+        return self._impact_excess(feet, self.reward_cfg.foot_wall_impact_threshold, faces_only=True)
 
     WALL_PUSH_CARRY = 5
     """Steps after a foot last pressed a face that ``ledge_wall_push`` still pays the rise: a kick
@@ -1324,7 +1701,7 @@ class ParkourEnv(gym.Env):
         (``_ratchet_step``'s, short of its goal) while both hands grip the active ledge and a foot
         pressed its face within ``WALL_PUSH_CARRY`` steps; 0 otherwise, and on a ledge without a
         take-off (Climb's, in Procedural: a cat leap's alone, 2026-11-15)."""
-        if not self.cfg.reward.ledge_wall_push:
+        if not self.reward_cfg.ledge_wall_push:
             return 0.0
         feet = set().union(*self._foot_geom_ids)
         pressing = sum(self._terrain_contact_forces(feet, faces_only=True).values()) >= self.WALL_PUSH_FORCE
@@ -1363,7 +1740,7 @@ class ParkourEnv(gym.Env):
         ledge's face, over the robot's weight, while the robot rises and its lower body is not
         yet over the edge; at most ``PUSH_WORK_CAP`` an episode, 0 otherwise, and on a ledge
         without a take-off (a cat leap's alone)."""
-        if not self.cfg.reward.ledge_push_power or not self._push_actuators:
+        if not self.reward_cfg.ledge_push_power or not self._push_actuators:
             return 0.0
         ledge = self._ledge_for(self._target_index)
         if (ledge is None or ledge.takeoff_x is None or ledge.passed_edge or float(self.data.qvel[2]) <= 0.0
@@ -1406,15 +1783,28 @@ class ParkourEnv(gym.Env):
     take-off start and peaked there given no push; given the take-off's full push it peaked at
     1.36-1.46."""
 
+    WALL_FACE_REACH = 0.1
+    """Metres from a waypoint's own wall face (``TerrainSpec.waypoint_wall_face``) a foot's contact
+    may be to count for it: a contact on a face lies on it, give or take the foot's penetration."""
+
+    def _wall_rule(self, field: str, default: float) -> float:
+        """The active waypoint's entry in ``TerrainSpec.waypoint_wall_<field>``, ``default`` without."""
+        values = getattr(self.terrain, f"waypoint_wall_{field}")
+        return float(values[self._target_index]) if 0 <= self._target_index < len(values) else default
+
     def _foot_on_wall(self) -> bool:
         """Whether a foot touches a scanned terrain face (a contact normal within ``FACE_NORMAL_Z`` of
         level) at least ``WALL_FOOT_OVER`` over the last waypoint before the active one that is not on
         a wall, the take-off platform's, and past the pit's start, the root at least
-        ``WALL_ROOT_OVER`` over that platform."""
+        ``WALL_ROOT_OVER`` over that platform. A waypoint with its own wall (the double wall run's,
+        ``TerrainSpec.waypoint_wall_face``) counts a foot on that face alone, and its heights from
+        ``waypoint_wall_drop`` under the platform, and only before ``waypoint_wall_end`` (over the pit)."""
         flags, before = self.terrain.waypoint_on_wall, self._target_index - 1
         while 0 < before < len(flags) and flags[before]:
             before -= 1
-        platform = float(self._waypoints[max(before, 0), 2])
+        platform = float(self._waypoints[max(before, 0), 2]) - self._wall_rule("drop", 0.0)
+        face = self._wall_rule("face", np.nan)
+        end = self._wall_rule("end", np.inf)
         if float(self.root_pos[2]) < platform + self.WALL_ROOT_OVER:
             return False
         floor = platform + self.WALL_FOOT_OVER
@@ -1427,12 +1817,34 @@ class ParkourEnv(gym.Env):
         groups = self.model.geom_group
         for contact in self.data.contact[: self.data.ncon]:
             if (abs(float(contact.frame[2])) > self.FACE_NORMAL_Z or float(contact.pos[2]) < floor
-                    or float(contact.pos[0]) < start):
+                    or not start <= float(contact.pos[0]) < end or abs(float(contact.pos[1]) - face) > self.WALL_FACE_REACH):
                 continue
             g1, g2 = int(contact.geom1), int(contact.geom2)
             if (g1 in feet and groups[g2] == 1) or (g2 in feet and groups[g1] == 1):
                 return True
         return False
+
+    def _plant_speed_score(self) -> float:
+        """The root's forward speed (along +x, the course's direction) as a wall waypoint counts, 0 at
+        ``RewardCfg.wall_plant_speed_range``'s first value or slower to 1 at its second or faster
+        (``wall_plant_speed``)."""
+        low, high = self.reward_cfg.wall_plant_speed_range
+        return float(np.clip((float(self.data.qvel[0]) - low) / (high - low), 0.0, 1.0))
+
+    def _curve_plant(self) -> None:
+        """A vertical ramp's plant (2026-11-30): the first step a foot touches its curve, on a run
+        from the course, pays ``wall_plant_speed`` by the root's forward speed then
+        (``_plant_speed_score``), as a wall run's plant on its wall does: the run's speed is the
+        ramp's rise, and the wall run's run-up learned a slow, early plant that fell."""
+        if not self._curve_plant_open:
+            return
+        feet, curve = set().union(*self._foot_geom_ids), self._curve_geom_ids
+        if any((c.geom1 in feet and c.geom2 in curve) or (c.geom2 in feet and c.geom1 in curve)
+               for c in self.data.contact[: self.data.ncon]):
+            self._curve_plant_open = False
+            self._plant_speed = self._plant_speed_score()
+            self._curve_plant_speeds[self._waypoint_module(self._target_index)] = float(self.data.qvel[0])
+            self._save_arrival("plant")
 
     def _advance_waypoint(self) -> bool:
         if self._target_index >= len(self._waypoints) - 1:
@@ -1444,8 +1856,15 @@ class ParkourEnv(gym.Env):
         # A wall waypoint by its foot rule alone, at any distance (the user, 2026-11-20): its place
         # only steers the run-up into the wall. Within the radius too until then, wall_run_0.0.5's
         # recorded wall touch, 0.72 m from it, never counted.
-        if (self._standing_at_target(on_top=True) if self._on_top_target() else self._foot_on_wall() if self._on_wall_target()
+        stood = self._stood_for(self._target_index)
+        if (stood.stood(self) if stood is not None  # the get-up's or the roll's: stood up again (GetUpActor, RollActor)
+                else self._standing_at_target(on_top=True) if self._on_top_target()
+                else self._foot_on_wall() if self._on_wall_target()
                 else self._distance_to_target() < self.cfg.waypoint_radius):
+            if self._on_wall_target():
+                self._save_arrival("plant")
+                self._plant_speed = self._plant_speed_score()
+                self._wall_planted = True  # this step: info["wall_plant"] (SymmetricPPO counts the teacher's)
             module = self._waypoint_module(self._target_index)
             if module > 0 and self._waypoint_module(self._target_index + 1) != module:
                 self._record_module(module, True)
@@ -1457,7 +1876,7 @@ class ParkourEnv(gym.Env):
             self._waypoints_reached += 1
             self._best_distance = self._distance_to_target()
             self._stall_counter = 0
-            self._ratchet_best = None
+            self._ratchet_best = self._foot_best = None
             self._height_stall = None
             if self._staged_for(self._target_index) is None or (
                     self._staged_for(self._target_index) is not self._staged_for(self._target_index - 1)):
@@ -1465,6 +1884,17 @@ class ParkourEnv(gym.Env):
                 self._reset_pose_score(-1)
             return True
         return False
+
+    def _get_up_for(self, index: int) -> "GetUpActor | None":
+        """The get-up (``GetUpActor``) whose waypoint is waypoint ``index``, or None."""
+        actor = self._staged_for(index)
+        return actor if isinstance(actor, GetUpActor) else None
+
+    def _stood_for(self, index: int) -> "GetUpActor | RollActor | None":
+        """The obstacle whose waypoint ``index`` counts only once the robot has stood up again on it
+        (a ``GetUpActor``'s pad, a ``RollActor``'s landing: their ``stood``), or None."""
+        actor = self._staged_for(index)
+        return actor if isinstance(actor, (GetUpActor, RollActor)) else None
 
     def _ledge_for(self, index: int) -> "LedgeActor | None":
         """The ledge whose top waypoint is waypoint ``index``, or None."""
@@ -1477,6 +1907,21 @@ class ParkourEnv(gym.Env):
         x = float(self._waypoints[index][0]) if 0 <= index < len(self._waypoints) else np.nan
         return next((a for a in self._actors if isinstance(a, (LedgeActor, StepActor)) and a.stage_set in self._stage_sets
                      and np.min(np.abs(np.array(getattr(a, "waypoint_xs", (a.waypoint_x,))) - x)) < 1e-6), None)
+
+    def _draw_start_pose(self, rng: np.random.Generator, options: dict | None, staged) -> str | None:
+        """This reset's start pose (``climb_starts.START_POSES``, or in stride ``STRIDE_POSES``), or
+        None: the one ``options["start_pose"]`` names ("any": one of ``EventCfg.start_poses`` at
+        random), else on a reset without a stage start, at ``start_pose_share``, one of them at random."""
+        events = self.cfg.events
+        names = events.start_poses or tuple(START_POSES)
+        name = (options or {}).get("start_pose")
+        if name is None and staged is None and events.start_pose_share and not events.reset_along_course:
+            name = "any" if rng.random() < events.start_pose_share else None
+        if name == "any":
+            name = names[int(rng.integers(len(names)))]
+        if name is not None and name not in START_POSES and name not in STRIDE_POSES:
+            raise ValueError(f"no start pose {name!r}; start poses: {sorted({**START_POSES, **STRIDE_POSES})}")
+        return name
 
     def _draw_stage_start(self, rng: np.random.Generator, options: dict | None) -> tuple[str, int] | None:
         """This reset's stage start, (stage, its obstacle's waypoint), or None: the stage
@@ -1509,7 +1954,9 @@ class ParkourEnv(gym.Env):
         index, actor = staged[int(rng.integers(len(staged)))]  # drawn first, as before sets (seeds replay)
         if stage is None:
             share = self.cfg.events.climb_stage_share
-            if not (share and self.cfg.terrain.curriculum and rng.random() < share):
+            # In training only, unless the task starts from its stages always (EventCfg.stage_start_always).
+            if not (share and (self.cfg.terrain.curriculum or self.cfg.events.stage_start_always)
+                    and rng.random() < share):
                 return None
             names = sorted({a.stage_set for _, a in staged})
             if len(names) > 1:  # obstacles of several sets: one by its weight, then one of its own
@@ -1561,12 +2008,22 @@ class ParkourEnv(gym.Env):
             pose = self._approach_pose(stage, ledge, rng)
         if stage in stage_set.start_x:  # anywhere along a stretch (the wall run's run-up)
             pose = replace(pose, offset=np.array([rng.uniform(*stage_set.start_x[stage]), *pose.offset[1:]]))
+        variants = stage_set.variants.get(stage)
+        if variants and rng.random() < stage_set.variant_share:  # a recorded fall or drop (the get-up's)
+            pose = variants[int(rng.integers(len(variants)))]
         if stage_set.module_speed and stage not in stage_set.own_speed:  # taken in stride, as fast as the module asks
             qvel = pose.qvel.copy()
             qvel[0] = self._module_speed(stage_set.skill)
             pose = replace(pose, qvel=qvel)
-        states = (self._ladder_states(stage_set, stage, pose, rise, getattr(ledge, "pit", None))
-                  or self._motion_states(stage, pose.rise, rise))
+        arrival, kept = None, self._arrival_starts.get(stage) if stage in stage_set.arrivals else None
+        share = 1.0 if stage in stage_set.arrival_only else stage_set.arrival_share
+        if kept and ledge is not None and rng.random() < share:  # none kept: seeds replay as before
+            arrival = kept.sample(rng, rise, getattr(ledge, "pit", None))
+        if arrival is not None:  # where the policy itself got to, at its own speed; no recorded states
+            pose, states, self._start_arrival = arrival, [], stage
+        else:
+            states = (self._ladder_states(stage_set, stage, pose, rise, getattr(ledge, "pit", None))
+                      or self._motion_states(stage, pose.rise, rise))
         share = self.cfg.events.stage_motion_share
         # A target-only stage is never started still, so a recorded move is its only start; an
         # approach pose (the cat leap's flight) is placed already moving, and keeps 1 - share. A
@@ -1585,16 +2042,173 @@ class ParkourEnv(gym.Env):
         if mirrored is None:
             mirrored = rng.random() >= 0.5
         if self._start_motion is not None:
-            self._motion_reference = self._reference_after(states, self._start_motion[1], mirrored)
+            followed, index = states, self._start_motion[1]
+            clip = self._clip(stage, pose.rise if pose.rise is not None else rise)
+            if clip is not None:  # tracked on to the clip's end, not just its stretch
+                followed = [state for _, state in clip]
+                index, self._start_clip = next(i for i, state in enumerate(followed) if state is states[index]), True
+                self._start_turn = followed[index].turn  # mirroring keeps the head angle
+            self._motion_reference = self._reference_after(followed, index, mirrored)
             step = states[self._start_motion[1]].step
             if stage in STEP_MOTION_ACTIONS and step is not None:
-                taught = np.array(STEP_MOTION_ACTIONS[stage], dtype=np.float32)
-                if mirrored:
-                    if self._taught_mirror is None:
-                        raise ValueError(f"{stage}'s taught actions cannot be mirrored: this robot's actuators do not mirror")
-                    taught = np.array([self._taught_mirror(action) for action in taught], dtype=np.float32)
-                self._taught_actions = (step, taught)
+                self._taught_actions = (step, self._taught(stage, mirrored))
+        elif arrival is not None and stage in STEP_MOTION_ACTIONS:
+            # A touchdown like the one the push was recorded from (its pose, the medoid of 0.0.17's):
+            # taught the push from its first action, as from the pose.
+            self._taught_actions = (-1, self._taught(stage, mirrored))
         return self._mirror_pose(pose) if mirrored else pose
+
+    def _taught(self, stage: str, mirrored: bool) -> np.ndarray:
+        """``stage``'s recorded move's taught actions (``STEP_MOTION_ACTIONS``), mirrored with the start."""
+        taught = np.array(STEP_MOTION_ACTIONS[stage], dtype=np.float32)
+        if mirrored:
+            if self._taught_mirror is None:
+                raise ValueError(f"{stage}'s taught actions cannot be mirrored: this robot's actuators do not mirror")
+            taught = np.array([self._taught_mirror(action) for action in taught], dtype=np.float32)
+        return taught
+
+    ARRIVAL_EVENTS = ("touchdown", "plant")
+    """What saves the policy's own arrival at a stage (``StageSet.arrivals``)."""
+    ARRIVAL_WINDOW = 0.12
+    """Metres along the run from the pose's planted foot within which a touchdown of the same foot
+    is an arrival at it: as the 0.0.17 touchdowns whose medoid is the last stride's pose were taken."""
+
+    def _arrivals(self, stage: str) -> ClimbStarts:
+        """This worker's kept arrivals at ``stage``."""
+        if stage not in self._arrival_starts:
+            self._arrival_starts[stage] = ClimbStarts()
+        return self._arrival_starts[stage]
+
+    def _planted_foot(self, stage_set: "StageSet", stage: str, rise: float) -> tuple[int, float]:
+        """The foot (index into the robot's feet) ``stage``'s pose stands on, its lowest or its
+        ``StageSet.stance`` one, and that foot's x relative to the obstacle (as the pose's offset
+        is), as made (unmirrored)."""
+        key = (id(stage_set), stage, round(rise, 3))
+        if key not in self._planted_feet:
+            pose, d = stage_set.pose(stage, rise), self._pose_data
+            d.qpos[0:3] = pose.offset
+            d.qpos[3:7] = pose.qpos[:4]
+            d.qpos[self._robot_qpos_adr] = pose.qpos[4:]
+            mujoco.mj_kinematics(self.model, d)
+            heights = [d.xpos[body, 2] for body in self._foot_body_ids]
+            foot = (self.robot.foot_bodies.index(stage_set.stance[stage]) if stage in stage_set.stance
+                    else int(np.argmin(heights)))
+            self._planted_feet[key] = (foot, float(d.xpos[self._foot_body_ids[foot], 0]))
+        return self._planted_feet[key]
+
+    def _save_arrival(self, event: str) -> None:
+        """Training with stage starts: keep the robot's state, relative to its staged obstacle (a
+        ``StepActor``'s or ``LedgeActor``'s, unmirrored), as an arrival at each stage whose
+        ``StageSet.arrivals`` event ``event`` is, the first time this episode has it there, if the
+        episode started before that stage (from the course, or a stage whose path passes it).
+        Marked passed if the module then passes (``_record_module``). The obstacle is the active
+        waypoint's if it keeps ``event``'s arrivals, else the nearest that does: the double wall
+        run's two walls each keep their own plants. A touchdown counts on the pose's planted foot,
+        the other one's on an obstacle not started one way round (no ``mirror``: the vertical
+        ramp's), kept mirrored."""
+        if not (self.cfg.events.climb_stage_share and self.cfg.terrain.curriculum):
+            return
+        found = self._arrival_stages(event)
+        if found is None:
+            return
+        actor, stage_set, stages = found
+        mirror = getattr(actor, "mirror", None)
+        for stage in stages:
+            key = f"{event}:{stage}"  # once an episode per stage
+            if key in self._climb_saved:
+                continue
+            flip = bool(mirror)
+            if event != "touchdown" and not self._arrives_fast(stage_set, stage, actor.rise, event):
+                continue
+            if event == "touchdown":
+                touched = self._touchdown_at(actor, stage_set, stage)
+                if touched is None:
+                    continue
+                flip = touched != self._planted_foot(stage_set, stage, actor.rise)[0]
+            state = ClimbState(
+                rise=actor.rise, offset=self.root_pos - (actor.riser_x, actor.y, actor.top_z),
+                qpos=np.concatenate([self.data.qpos[3:7], self.data.qpos[self._robot_qpos_adr]]),
+                qvel=np.concatenate([self.data.qvel[0:6], self.data.qvel[self._robot_dof_adr]]), event=event, pit=actor.pit)
+            if flip:
+                state = self._mirror_pose(state)
+            self._climb_saved[key] = self._arrivals(stage).add(state)
+
+    def _arrival_stages(self, event: str) -> tuple["StepActor | LedgeActor", "StageSet", list[str]] | None:
+        """The staged obstacle that keeps ``event``'s arrivals (the active waypoint's if it does,
+        else the nearest that does), its stage set, and the stages ``event`` arrives at on it that
+        this episode can reach: all of them on a run from the course, those its start's path passes
+        on one started there. None where no obstacle keeps ``event``'s."""
+        x = float(self.root_pos[0])
+        actors = [a for a in self._actors if isinstance(a, (StepActor, LedgeActor)) and a.stage_set in self._stage_sets
+                  and event in self._stage_sets[a.stage_set].arrivals.values()]
+        if not actors:
+            return None
+        active = self._staged_for(self._target_index)
+        actor = active if active in actors else min(actors, key=lambda a: abs(a.riser_x - x))
+        stage_set = self._stage_sets[actor.stage_set]
+        start = self._start_stage if actor is self._staged_for(self._start_target_index) else None
+        return actor, stage_set, [s for s, e in stage_set.arrivals.items() if e == event and (
+            start is None or (start != s and s in stage_set.path(start)))]
+
+    ARRIVAL_SPEED_SHARE = 0.5
+    """The least share of its pose's forward speed a touchdown arrives with to count as one: the
+    vertical ramp kept its robot's slides back down the curve from the face, at 0 m/s, as ~40% of
+    vertical_ramp_0.0.2's arrivals at the top step (2026-11-30)."""
+
+    def _touchdown_at(self, actor: "StepActor | LedgeActor", stage_set: "StageSet", stage: str) -> int | None:
+        """The foot this step touched down with as an arrival at ``stage``'s pose, or None: the
+        only foot down, landing within ``ARRIVAL_WINDOW`` of where the pose plants its foot, moving
+        on fast enough (``_arrives_fast``). The pose's planted foot
+        counts, the other one on a mirrored obstacle (``mirror``), either on one not started one way
+        round (no ``mirror``: the vertical ramp's)."""
+        touched = [int(f) for f in self._touchdowns]
+        if len(touched) != 1 or self._feet_in_contact.sum() != 1:
+            return None
+        mirror = getattr(actor, "mirror", None)
+        foot, foot_x = self._planted_foot(stage_set, stage, actor.rise)
+        other = len(self._foot_body_ids) - 1 - foot
+        if touched[0] not in ((other,) if mirror else (foot,) if mirror is not None else (foot, other)):
+            return None
+        if abs(float(self.data.xpos[self._foot_body_ids[touched[0]], 0]) - actor.riser_x - foot_x) > self.ARRIVAL_WINDOW:
+            return None
+        if not self._arrives_fast(stage_set, stage, actor.rise, "touchdown"):
+            return None
+        return touched[0]
+
+    def _arrives_fast(self, stage_set: "StageSet", stage: str, rise: float, event: str) -> bool:
+        """Whether the root moves on fast enough this step for an arrival at ``stage``: at its
+        ``StageSet.arrival_speed`` share of the speed its module asks (``_module_speed``) or more,
+        else a touchdown at ``ARRIVAL_SPEED_SHARE`` of the pose's forward speed; any speed for
+        another event (a plant) the set names no share for."""
+        speed = float(self.data.qvel[0])
+        if stage in stage_set.arrival_speed:
+            return speed >= stage_set.arrival_speed[stage] * self._module_speed(stage_set.skill)
+        return event != "touchdown" or speed >= self.ARRIVAL_SPEED_SHARE * float(stage_set.pose(stage, rise).qvel[0])
+
+    def _touchdown_reach(self) -> float:
+        """``touchdown_reach``'s score this step: at each of the episode's first arrivals by
+        touchdown at a stage (``_touchdown_at``, as kept by ``_save_arrival``), how far ahead of
+        the root the landing foot is, 0 at ``RewardCfg.touchdown_reach_low`` or less, 1 at the
+        stage's pose's own reach or more, linear between. Summed over the stages it arrives at."""
+        low = self.reward_cfg.touchdown_reach_low
+        if not self.reward_cfg.touchdown_reach or not len(self._touchdowns):
+            return 0.0
+        found = self._arrival_stages("touchdown")
+        if found is None:
+            return 0.0
+        actor, stage_set, stages = found
+        score = 0.0
+        for stage in stages:
+            if stage in self._touchdowns_paid:
+                continue
+            touched = self._touchdown_at(actor, stage_set, stage)
+            if touched is None:
+                continue
+            self._touchdowns_paid.add(stage)
+            reach = float(self.data.xpos[self._foot_body_ids[touched], 0] - self.root_pos[0])
+            made = self._planted_foot(stage_set, stage, actor.rise)[1] - float(stage_set.pose(stage, actor.rise).offset[0])
+            score += float(np.clip((reach - low) / max(made - low, 1e-6), 0.0, 1.0))
+        return score
 
     @staticmethod
     def _ladder_states(stage_set: "StageSet", stage: str, pose: ClimbState, rise: float,
@@ -1652,6 +2266,11 @@ class ParkourEnv(gym.Env):
         rise = round(rise, 3)
         key = (stage, made, rise)
         if key not in self._motion_fit:
+            clip = self._clip(stage, made if made is not None else rise)
+            if clip is not None:  # its stretch of the clip, a state every CLIP_START_EVERY steps
+                stretch = [state for name, state in clip if name == stage]
+                self._motion_fit[key] = stretch[::self.CLIP_START_EVERY]
+                return self._motion_fit[key]
             if stage in CAT_LEAP_MOTIONS:
                 # A cat leap's moves happen at its wall, whose face runs CAT_LEAP_FACE below the
                 # take-off floor: the hang's feet are 0.9 m under the top, below a 0.8 m wall's floor.
@@ -1690,19 +2309,59 @@ class ParkourEnv(gym.Env):
             self._motion_fit[key] = states + here
         return self._motion_fit[key]
 
+    CLIP_START_EVERY = 4
+    """Control steps between a reference clip's states a stage starts from (``StageSet.clip``):
+    0.06 s, ~3-15 per stage's stretch for the reverse curriculum to work back through; the tracking
+    reference keeps every step."""
+
+    def _clip(self, stage: str, made: float) -> list[tuple[str, ClimbState]] | None:
+        """The reference clip ``stage`` is on (``StageSet.clip``), through its set's poses laid out
+        for ``made`` (the poses' height: the roll's drop), one control step apart and tagged by the
+        stage each state leaves from (``keyframe_clip``); None for a stage on no clip."""
+        stage_set = next((s for s in self._stage_sets.values() if stage in s.clip[:-1]), None)
+        if stage_set is None:
+            return None
+        key = (stage_set.skill, round(made, 3))
+        if key not in self._clips:
+            keys = [(name, stage_set.pose(name, made)) for name in stage_set.clip]
+            self._clips[key] = self._spliced(stage_set, keyframe_clip(keys, self.dt), made)
+        return self._clips[key]
+
+    @staticmethod
+    def _spliced(stage_set, clip: list[tuple[str, ClimbState]], made: float) -> list[tuple[str, ClimbState]]:
+        """``clip`` with its tail from the first of its poses that has a move recorded out of it
+        every step (``STEP_MOTIONS``, made at ``StageSet.clip_recorded_at``) replaced by that move,
+        moved to the pose's place at ``made`` and stepped on from the pose: the roll's get-up from
+        the seat, a physical move where the kinematic one never stood (2026-12-10, the user)."""
+        if stage_set.clip_recorded_at is None:
+            return clip
+        for name in stage_set.clip[:-1]:
+            recorded = STEP_MOTIONS.get(name, ())
+            if not recorded or any(state.step is None for state in recorded):
+                continue
+            k = next(i for i, (stage, _) in enumerate(clip) if stage == name)
+            shift = stage_set.pose(name, made).offset - stage_set.pose(name, stage_set.clip_recorded_at).offset
+            # the state recorded at step i came after the move's i-th action: i + 1 steps after the pose
+            return clip[:k + 1] + [(name, replace(state, offset=state.offset + shift, step=k + 1 + state.step,
+                                                  event="clip", rise=made)) for state in recorded]
+        return clip
+
     def _reference_after(self, states: list[ClimbState], index: int,
-                         mirrored: bool) -> tuple[np.ndarray, np.ndarray] | None:
+                         mirrored: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
         """``motion_tracking``'s reference after a start from ``states[index]``: (the control steps
-        from it to it and each later state, their joint angles, mirrored as the start was), or None
-        where a state's step was not recorded (``ClimbState.step``) or none follows it."""
+        from it to it and each later state, their joint angles and root orientations, mirrored as the
+        start was), or None where a state's step was not recorded (``ClimbState.step``) or none
+        follows it."""
         later = states[index:]
         if len(later) < 2 or any(state.step is None for state in later):
             return None
         joints = np.array([state.qpos[4:] for state in later])
+        quats = np.array([state.qpos[:4] for state in later], dtype=float)
         if mirrored:
             mirror = symmetry.hinge_mirror(self.model, self._robot_joint_ids)
             joints = np.array([mirror(angles) for angles in joints])
-        return np.array([state.step - later[0].step for state in later], dtype=float), joints
+            quats = quats * (1.0, -1.0, 1.0, -1.0)  # as _mirror_pose
+        return np.array([state.step - later[0].step for state in later], dtype=float), joints, quats
 
     def _motion_action(self) -> np.ndarray | None:
         """The recorded move's action for the coming step after a start along it, as the policy
@@ -1716,21 +2375,42 @@ class ParkourEnv(gym.Env):
         index = step + 1 + self._step_count
         return taught[index] if index < len(taught) else None
 
+    def _reference_now(self) -> tuple[int, float] | None:
+        """Where this step falls on the recorded move's reference (``_motion_reference``): (the
+        index of the state after it, the share of the way there from the one before), or None past
+        its last state and after any other start."""
+        if self._motion_reference is None:
+            return None
+        steps = self._motion_reference[0]
+        t = float(self._step_count)
+        if t > steps[-1]:
+            return None
+        i = max(1, min(int(np.searchsorted(steps, t, side="right")), len(steps) - 1))
+        return i, (t - steps[i - 1]) / (steps[i] - steps[i - 1])
+
     def _motion_tracking(self) -> float:
         """``motion_tracking``'s share this step: ``exp(-(rms / motion_tracking_sigma)^2)`` of the
         joints' root-mean-square distance from the recorded move's as many steps after the start,
         between its states linearly; 0 past its last state and after any other start."""
-        if self._motion_reference is None or not self.cfg.reward.motion_tracking:
+        now = self._reference_now() if self.reward_cfg.motion_tracking else None
+        if now is None:
             return 0.0
-        steps, joints = self._motion_reference
-        t = float(self._step_count)
-        if t > steps[-1]:
-            return 0.0
-        i = max(1, min(int(np.searchsorted(steps, t, side="right")), len(steps) - 1))
-        share = (t - steps[i - 1]) / (steps[i] - steps[i - 1])
+        (i, share), joints = now, self._motion_reference[1]
         target = joints[i - 1] + share * (joints[i] - joints[i - 1])
         rms = float(np.sqrt(np.mean((self.data.qpos[self._robot_qpos_adr] - target) ** 2)))
-        return float(np.exp(-(rms / self.cfg.reward.motion_tracking_sigma) ** 2))
+        return float(np.exp(-(rms / self.reward_cfg.motion_tracking_sigma) ** 2))
+
+    def _motion_root_tracking(self) -> float:
+        """``motion_tracking_root``'s share this step: ``exp(-(angle / motion_tracking_root_sigma)^2)``
+        of the trunk's rotation from the recorded move's as many steps after the start, slerped
+        between its states; 0 past its last state and after any other start. The roll's head going
+        over is the trunk's turn, which the joints alone do not see (2026-12-09)."""
+        now = self._reference_now() if self.reward_cfg.motion_tracking_root else None
+        if now is None:
+            return 0.0
+        (i, share), quats = now, self._motion_reference[2]
+        angle = quat_distance(self.data.qpos[3:7], slerp(quats[i - 1], quats[i], share))
+        return float(np.exp(-(angle / self.reward_cfg.motion_tracking_root_sigma) ** 2))
 
     def _lowest_sole(self, data: mujoco.MjData) -> float:
         """The lowest foot sole's height (its sphere's bottom) in ``data``: a recorded state's, placed
@@ -1767,16 +2447,84 @@ class ParkourEnv(gym.Env):
         yaw range)."""
         events = self.cfg.events
         noise, yaw_range = self._stage_set.jitter.get(self._start_stage, (noise, events.stage_yaw_range))
+        self._jitter_pose(qpos, rng, noise, yaw_range, events.stage_lateral_range, lift=self._stage_set.heading_free)
+
+    def _park_start_blocks(self) -> bool:
+        """Put the starting blocks back out of the way (``scene.START_BLOCK_PARKED``); False."""
+        self.data.mocap_pos[self._start_block_mocap] = START_BLOCK_PARKED
+        self.data.mocap_quat[self._start_block_mocap] = (1.0, 0.0, 0.0, 0.0)
+        mujoco.mj_kinematics(self.model, self.data)
+        return False
+
+    def _place_start_blocks(self, rng: np.random.Generator) -> bool:
+        """``EventCfg.start_block_share`` of set starts: a block behind each foot, its face against
+        the foot's sphere, sloped back at ``start_block_angles`` (front, rear by how far along the
+        set's heading each foot is; the heading from the feet to the hands), each angle, gap,
+        shift and turn jittered. A set where a block would cut into anything of the robot's but
+        its own foot (the other foot, a shin) gets none. Whether it placed them."""
+        events = self.cfg.events
+        self._park_start_blocks()
+        if not events.start_block_share or rng.random() >= events.start_block_share:
+            return False
+        m, d = self.model, self.data
+        feet = [min(ids, key=lambda g: -m.geom_size[g, 0]) for ids in self._foot_geom_ids]  # each foot's sphere
+        hands = [m.geom(f"{side}_hand").id for side in ("left", "right")]
+        heading = (d.geom_xpos[hands, :2].mean(axis=0) - d.geom_xpos[feet, :2].mean(axis=0))
+        heading /= np.linalg.norm(heading)
+        front, rear = sorted(feet, key=lambda g: -float(heading @ d.geom_xpos[g, :2]))
+        thick, _, half_face = START_BLOCK_HALF_SIZE
+        for mocap, foot, angle in zip(self._start_block_mocap, (front, rear), events.start_block_angles):
+            alpha = angle + rng.uniform(-events.start_block_angle_noise, events.start_block_angle_noise)
+            psi = np.arctan2(heading[1], heading[0]) + rng.uniform(-events.start_block_yaw, events.start_block_yaw)
+            along = np.array([np.cos(psi), np.sin(psi), 0.0])
+            normal = np.sin(alpha) * along + np.array([0.0, 0.0, np.cos(alpha)])  # the face's, forward and up
+            up_face = -np.cos(alpha) * along + np.array([0.0, 0.0, np.sin(alpha)])  # up its slope, leaning back
+            radius = float(m.geom_size[foot, 0])
+            centre = d.geom_xpos[foot].copy()
+            centre[2] = self._terrain_height_below(centre[:2], centre[2]) + radius  # resting on the floor
+            touch = centre - radius * normal  # where the sphere meets the face
+            across = np.array([-np.sin(psi), np.cos(psi), 0.0])
+            d.mocap_pos[mocap] = (touch - thick * normal + (half_face - 0.08) * up_face  # 8 cm of face below the touch
+                                  - rng.uniform(0.0, events.start_block_gap) * along
+                                  + rng.uniform(-events.start_block_lateral, events.start_block_lateral) * across)
+            quat = np.zeros(4)  # yaw psi, then the slab pitched so its +x face is the sloped face
+            mujoco.mju_mulQuat(quat, np.array([np.cos(psi / 2), 0.0, 0.0, np.sin(psi / 2)]),
+                               np.array([np.cos((alpha - np.pi / 2) / 2), 0.0, np.sin((alpha - np.pi / 2) / 2), 0.0]))
+            d.mocap_quat[mocap] = quat
+        mujoco.mj_forward(m, d)
+        own = {(self._start_block_ids[0], front), (self._start_block_ids[1], rear)}
+        for contact in d.contact[: d.ncon]:
+            pair = (int(contact.geom1), int(contact.geom2))
+            block = next((g for g in pair if g in self._start_block_ids), None)
+            other = pair[1] if block == pair[0] else pair[0]
+            if (block is not None and other in self._robot_geom_ids and (block, other) not in own
+                    and contact.dist < -self.STAGE_START_DEPTH):
+                return self._park_start_blocks()  # the other foot or a shin inside a block
+        return True
+
+    def _jitter_pose(self, qpos: np.ndarray, rng: np.random.Generator, noise: float, yaw_range: float,
+                     lateral: float, lift: bool) -> None:
+        """``_jitter_stage_pose``'s jitter by these ranges: joints by up to ``noise``, yaw by up to
+        ``yaw_range``, across by up to ``lateral``, redrawn while a contact sinks deeper than
+        ``STAGE_START_DEPTH``, or with ``lift`` lifted clear of a flat floor instead."""
         pose = qpos.copy()
         for _ in range(8):
             yaw = rng.uniform(-yaw_range, yaw_range)
             candidate = pose.copy()
             candidate[self._robot_qpos_adr] += rng.uniform(-noise, noise, size=len(self._robot_qpos_adr))
-            candidate[1] += rng.uniform(-events.stage_lateral_range, events.stage_lateral_range)
+            candidate[1] += rng.uniform(-lateral, lateral)
             mujoco.mju_mulQuat(candidate[3:7], np.array([np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]), pose[3:7])
             self.data.qpos[:] = candidate
             mujoco.mj_forward(self.model, self.data)
-            if min([c.dist for c in self.data.contact[: self.data.ncon]] or [0.0]) >= -self.STAGE_START_DEPTH:
+            depth = min([c.dist for c in self.data.contact[: self.data.ncon]] or [0.0])
+            if depth < -self.STAGE_START_DEPTH and lift:
+                # Lying or crouched on a flat floor (the get-up's, a start pose's), lifted clear
+                # instead: almost any joint noise sank a limb of a pose resting there.
+                candidate[2] -= depth
+                self.data.qpos[:] = candidate
+                mujoco.mj_forward(self.model, self.data)
+                depth = min([c.dist for c in self.data.contact[: self.data.ncon]] or [0.0])
+            if depth >= -self.STAGE_START_DEPTH:
                 qpos[:] = candidate
                 return
 
@@ -1851,13 +2599,42 @@ class ParkourEnv(gym.Env):
         ``KNEE_FLOOR`` over the floor on a ledge lower than 0.75 m."""
         return max(self.KNEE_FROM, self.KNEE_FLOOR - ledge.rise)
 
+    def _foot_up(self, ledge: LedgeActor) -> float:
+        """``ledge_foot``'s measure: the higher foot's height relative to ``ledge``'s top (metres,
+        negative under it)."""
+        return float(self.data.xpos[self._foot_body_ids, 2].max() - ledge.top_z)
+
+    def _foot_ratchet(self, ledge: "LedgeActor | None") -> tuple[float, bool]:
+        """``ledge_foot``'s ratchet this step: (the metres its new best gained short of the top,
+        whether it beat its best by ``RATCHET_MARGIN``). Only while both hands grip ``ledge``; the
+        first gripping step sets the best."""
+        if not self.reward_cfg.ledge_foot or ledge is None or not all(ledge.gripping):
+            return 0.0, False
+        foot = self._foot_up(ledge)
+        self._foot_up_best = foot if self._foot_up_best is None else max(self._foot_up_best, foot)
+        best, self._foot_best = self._foot_best, foot if self._foot_best is None else max(self._foot_best, foot)
+        if best is None or foot <= best + self.RATCHET_MARGIN:
+            return 0.0, False
+        return max(0.0, min(foot, 0.0) - min(best, 0.0)), True
+
+    def _grip_arm_use(self) -> float:
+        """``grip_arm_effort``'s measure this step: while a hand grips a ledge, the mean over the
+        arm motors (``_arm_actuators``) of their last torque's squared share of its limit; 0 with
+        no grip or the cost off."""
+        if not self.reward_cfg.grip_arm_effort or not any(
+                isinstance(actor, LedgeActor) and any(actor.gripping) for actor in self._actors):
+            return 0.0
+        share = self.data.ctrl[self._arm_actuators] / self._ctrl_range[self._arm_actuators, 1]
+        return float(np.mean(np.square(share)))
+
     def _ratchet_step(self) -> tuple[int, float, bool]:
         """``ledge_ratchet``'s two ratchets, while the active waypoint is an on-top one: (how many
         did not beat their best by ``RATCHET_MARGIN`` and are short of their goal, the metres
         their new bests gained short of the goals for ``ledge_best``, whether either beat it).
         The lower body's height and the whole body's planar distance to the waypoint, and with
         ``ledge_knee`` a third, a knee's drive up and onto the top (``_knee_up``), charged only
-        at the wall (2026-11-05: climb_0.0.12 never got a knee up from a run-up); the bests
+        at the wall (2026-11-05: climb_0.0.12 never got a knee up from a run-up), and with
+        ``ledge_foot`` the higher foot's while gripping (``_foot_ratchet``, never charged); the bests
         start at the waypoint switch (a stage start's pose), the first step only sets them. How
         many bests are still short of their goals, what each further step without one is
         charged, is kept for ``ledge_forfeit``; the steps at a ledge's wall since the last new best
@@ -1867,7 +2644,7 @@ class ParkourEnv(gym.Env):
         self._ratchet_height_gain = 0.0  # the new best height's metres this step (ledge_wall_push)
         stalled_for, self._height_stall = self._height_stall, None
         if not self._on_top_target():
-            self._ratchet_best = None
+            self._ratchet_best = self._foot_best = None
             return 0, 0.0, False
         target = self._target()
         com = self.data.subtree_com[self._root_body_id]
@@ -1875,7 +2652,7 @@ class ParkourEnv(gym.Env):
         distance = float(np.linalg.norm(target[:2] - com[:2]))
         top = target[2] + self.RATCHET_HEIGHT_GOAL
         ledge = self._ledge_for(self._target_index)
-        knee = self._knee_up(ledge) if self.cfg.reward.ledge_knee and ledge is not None and ledge.knees else None
+        knee = self._knee_up(ledge) if self.reward_cfg.ledge_knee and ledge is not None and ledge.knees else None
         if knee is not None:
             self._knee_up_best = knee if self._knee_up_best is None else max(self._knee_up_best, knee)
         if self._ratchet_best is None:
@@ -1884,6 +2661,7 @@ class ParkourEnv(gym.Env):
                                    + int(knee is not None and knee < self.KNEE_ON_GOAL))
             return 0, 0.0, True
         best_height, best_distance, best_knee = self._ratchet_best
+        foot_gain, footed = self._foot_ratchet(ledge)
         rose = height > best_height + self.RATCHET_MARGIN
         closer = distance < best_distance - self.RATCHET_MARGIN
         kneed = knee is not None and knee > best_knee + self.RATCHET_MARGIN
@@ -1894,7 +2672,7 @@ class ParkourEnv(gym.Env):
                                + int(knee is not None and self._ratchet_best[2] < self.KNEE_ON_GOAL))
         at_wall = ledge is not None and ledge.at_wall(self)
         if at_wall and self._ratchet_best[0] < top:
-            self._height_stall = 0 if rose or kneed or stalled_for is None else stalled_for + 1
+            self._height_stall = 0 if rose or kneed or footed or stalled_for is None else stalled_for + 1
         gain = self._ratchet_height_gain = max(0.0, min(self._ratchet_best[0], top) - min(best_height, top))
         if knee is not None:
             gain += max(0.0, min(self._ratchet_best[2], self.KNEE_ON_GOAL) - min(best_knee, self.KNEE_ON_GOAL))
@@ -1902,11 +2680,11 @@ class ParkourEnv(gym.Env):
         def remaining(d: float) -> float:
             return max(min(d, self.RATCHET_DISTANCE_FROM), self.RATCHET_DISTANCE_GOAL)
 
-        gain += max(0.0, remaining(best_distance) - remaining(self._ratchet_best[1]))
+        gain += max(0.0, remaining(best_distance) - remaining(self._ratchet_best[1])) + foot_gain
         stuck = int(not rose and best_height < top)
         stuck += int(not closer and best_distance > self.RATCHET_DISTANCE_GOAL)
         stuck += int(knee is not None and at_wall and not kneed and best_knee < self.KNEE_ON_GOAL)
-        return stuck, gain, rose or closer or kneed
+        return stuck, gain, rose or closer or kneed or footed
 
     def _stall_steps_left(self) -> int:
         """Steps until a stall ends the episode if nothing improves: the stall clock's, or at a
@@ -1974,7 +2752,13 @@ class ParkourEnv(gym.Env):
         """m/s ``skill``'s modules ask: its speed level under the skill speed curriculum, else
         ``base_speed`` times its factor, at most its speed cap. Until 2026-11-16 the speed level only
         capped that ask, so a stage start in stride (``StageSet.module_speed``) began a 2.15 m/s climb
-        at 0.6 m/s (2 x 0.3), and step_up_0.0.1's step-up starts passed 11-16%."""
+        at 0.6 m/s (2 x 0.3), and step_up_0.0.1's step-up starts passed 11-16%. Under
+        ``course_speed_range`` its module's drawn speed (cat_leap_0.0.8's take-off and flight starts
+        began at 2.6 m/s while their targets asked 3-6)."""
+        modules = self.terrain.modules
+        for module, speed in self._course_speeds.items():
+            if 0 < module < len(modules) and modules[module] == skill:
+                return speed
         if skill in self._skill_speed:
             return float(self._skill_speed[skill])
         return float(min(self.cfg.base_speed * self.cfg.skill_speed_factor.get(skill, self.cfg.default_speed_factor),
@@ -1995,6 +2779,8 @@ class ParkourEnv(gym.Env):
         d.qpos[3:7] = pose.qpos[:4]
         d.qpos[self._robot_qpos_adr] = pose.qpos[4:]
         mujoco.mj_kinematics(self.model, d)
+        if stage_set.heading_free:  # about the pose's own root (``_pose_distances``)
+            return self._climb_point_positions(d) - (d.qpos[0], d.qpos[1], ledge.top_z)
         line = ledge.y if stage_set.lateral else d.qpos[1]  # the wall's face, or the root's own line
         return self._climb_point_positions(d) - (ledge.riser_x, line, ledge.top_z)
 
@@ -2011,11 +2797,13 @@ class ParkourEnv(gym.Env):
         the ledge as the jump pose's hands, less a whole for each ``GRIP_SPREAD_WINDOW`` narrower or
         wider, at least 0; else 0."""
         catch = self._stage_set.catch  # the climb's jump pose, the cat leap's hang
-        if not self.cfg.reward.ledge_grip_spread or catch not in self._pose_order:
+        if not self.reward_cfg.ledge_grip_spread or catch not in self._pose_order:
             return 0.0
         ledge = next((a for a in self._actors if isinstance(a, LedgeActor) and a.caught_now), None)
         if ledge is None or self._pose_stage >= self._pose_order.index(catch):
             return 0.0
+        if self._stage_sets[ledge.stage_set] is not self._stage_set:
+            return 0.0  # another obstacle's ledge (a climb's caught on the way to a cat leap): not this catch's
         grips = self.model.eq_data[[pin for _, pin in ledge.grips], 3:6]  # where each hand was pinned
         hands = self._stage_points(catch, ledge)[[self.robot.climb_points.index(g) for g in self.robot.grip_geoms]]
         spread, target = abs(grips[0, 1] - grips[1, 1]), abs(hands[0, 1] - hands[1, 1])
@@ -2051,7 +2839,7 @@ class ParkourEnv(gym.Env):
         until then 0 wherever it gripped, and cat_leap_0.0.5 gripped 0.25-0.3 m back on the top,
         its body flat against the wall, paid as for the lip); 0 elsewhere, and on the first step
         of a window."""
-        ledge = self._reach_ledge() if self.cfg.reward.ledge_reach else None
+        ledge = self._reach_ledge() if self.reward_cfg.ledge_reach else None
         if ledge is None:
             self._reach_distance = None
             return 0.0
@@ -2090,7 +2878,7 @@ class ParkourEnv(gym.Env):
         last step, capped at ``REACH_CAP``, in ``_reach_ledge``'s window from ``KNEE_REACH_FROM``
         with no foot on the ground; 0 elsewhere, and on the first step in the air, so a stride's
         landing starts it over and only the flight from the last push pays."""
-        ledge = self._reach_ledge(self.KNEE_REACH_FROM) if self.cfg.reward.ledge_knee_reach else None
+        ledge = self._reach_ledge(self.KNEE_REACH_FROM) if self.reward_cfg.ledge_knee_reach else None
         if ledge is None or not ledge.knees or self._feet_on_ground():
             self._knee_distance = None
             return 0.0
@@ -2099,9 +2887,9 @@ class ParkourEnv(gym.Env):
         last, self._knee_distance = self._knee_distance, distance
         return 0.0 if last is None else last - distance
 
-    JOINT_GROUPS = {"arms": ("shoulder", "elbow"), "legs": ("hip", "knee")}
+    JOINT_GROUPS = {"arms": ("shoulder", "elbow"), "legs": ("hip", "knee"), "stride": ("hip_y", "knee")}
     """Joint groups a leap's approach draws to a stage pose's (``StageSet.reach_joints``), by the
-    parts of their joints' names."""
+    parts of their joints' names; ``stride`` the legs ``run_leg_pose`` scores (``_stride_step``)."""
     JOINT_REACH_FROM = {"arms": REACH_FROM, "legs": 0.0}
     """Metres before a leap's take-off edge each group's ``_joint_reach`` starts: the arms come up
     on the run-up's last metre; the legs tuck only from the edge, after the drive foot's push."""
@@ -2138,24 +2926,28 @@ class ParkourEnv(gym.Env):
         from the wall's face, on its own side); ``only`` those climb points (``RobotSpec.
         climb_points``' names), or all."""
         targets = self._pose_targets(ledge)
-        lateral = self._stage_sets[ledge.stage_set].lateral
+        stage_set = self._stage_sets[ledge.stage_set]
+        lateral = stage_set.lateral
         line = ledge.y if lateral else self.data.qpos[1]
-        points = self._climb_point_positions(self.data) - (ledge.riser_x, line, ledge.top_z)
+        x = self.data.qpos[0] if stage_set.heading_free else ledge.riser_x
+        points = self._climb_point_positions(self.data) - (x, line, ledge.top_z)
         mirrored = None if lateral else points[self._climb_point_mirror] * (1.0, -1.0, 1.0)
         if only is not None:
             keep = [self.robot.climb_points.index(name) for name in only]
             targets, points = targets[:, keep], points[keep]
             mirrored = None if mirrored is None else mirrored[keep]
+        rms = _rms_any_heading if stage_set.heading_free else _rms
         if mirrored is None:
-            return _rms(targets, points)
-        return np.minimum(_rms(targets, points), _rms(targets, mirrored))
+            return rms(targets, points)
+        return np.minimum(rms(targets, points), rms(targets, mirrored))
 
     def _pose_reach(self, ledge: LedgeActor) -> tuple[np.ndarray, np.ndarray]:
         """(each stage pose's distance to the next, each one's reach: ``POSE_REACH_SHARE`` of the
-        distance to its nearer neighbour) on ``ledge``."""
+        distance to its nearer neighbour, at least the stage set's ``reach_floor``) on ``ledge``."""
         targets = self._pose_targets(ledge)
         gaps = _rms(targets[:-1], targets[1:])
-        return gaps, self.POSE_REACH_SHARE * np.minimum(np.append(gaps, np.inf), np.insert(gaps, 0, np.inf))
+        reach = self.POSE_REACH_SHARE * np.minimum(np.append(gaps, np.inf), np.insert(gaps, 0, np.inf))
+        return gaps, np.maximum(reach, self._stage_sets[ledge.stage_set].reach_floor)
 
     def _on_leap(self, ledge) -> bool:
         """Whether the robot is on a leap's approach (a ``LedgeActor`` with a ``takeoff_x``), from
@@ -2171,11 +2963,12 @@ class ParkourEnv(gym.Env):
         the furthest stage reached (its pose
         within reach, ``POSE_REACH_SHARE``, on either side) plus how far the climb points have
         closed on the next stage's, out of the two poses' distance plus the next one's reach
-        (out of where the score began, before the first); only a new best pays, or with
+        (out of where the score began, before the first), the next stage skipped for a nearer one
+        further on with ``stage_pose_skip``; only a new best pays, or with
         ``stage_pose_two_sided`` every change, rises and falls alike; the first step only sets it."""
         last = len(self._pose_order) - 1
-        if not self.cfg.reward.stage_pose or not self._climb_points:
-            return 0.0
+        if not self.reward_cfg.stage_pose or not self._climb_points or self._fallen:
+            return 0.0  # down after a fall: a step-up's poses are not the get-up's (_fall_down)
         ledge = self._staged_for(self._target_index)
         if ledge is None or (isinstance(ledge, LedgeActor) and not self._on_top_target()):
             return 0.0
@@ -2183,9 +2976,18 @@ class ParkourEnv(gym.Env):
             return 0.0
         distance = self._pose_distances(ledge)
         gaps, reach = self._pose_reach(ledge)
-        reached = [j for j in range(self._pose_stage + 1, last + 1) if distance[j] <= reach[j]]
+        furthest = last if self.reward_cfg.stage_pose_max_leap is None else min(
+            last, self._pose_stage + 1 + self.reward_cfg.stage_pose_max_leap)  # RewardCfg.stage_pose_max_leap
+        reached = [j for j in range(self._pose_stage + 1, furthest + 1) if distance[j] <= reach[j]]
         if reached:
             self._pose_stage = max(reached)
+        elif self.reward_cfg.stage_pose_skip and self._pose_stage + 2 <= last:
+            # The robot's own route past the next pose (``RewardCfg.stage_pose_skip``): the nearest
+            # pose further on, by its reach, if nearer than the next and within the skip's reach.
+            ahead = range(self._pose_stage + 2, last + 1)
+            j = min(ahead, key=lambda k: distance[k] / reach[k])
+            if distance[j] < distance[self._pose_stage + 1] and distance[j] <= self.reward_cfg.stage_pose_skip * reach[j]:
+                self._pose_stage = j - 1
         stage = self._pose_stage
         if stage < last:
             if stage >= 0:
@@ -2202,7 +3004,7 @@ class ParkourEnv(gym.Env):
             return 0.0
         if self._height_stall is not None and score > self._pose_best + self.POSE_STALL_MARGIN:
             self._height_stall = 0
-        if self.cfg.reward.stage_pose_two_sided:
+        if self.reward_cfg.stage_pose_two_sided:
             gain = score - self._pose_score
         else:
             gain = max(0.0, score - self._pose_best)
@@ -2210,12 +3012,60 @@ class ParkourEnv(gym.Env):
         self._pose_best = max(self._pose_best, score)
         return gain
 
+    @property
+    def reward_cfg(self):
+        """The reward settings in force this step: ``cfg.reward``, with ``cfg.skill_rewards``'
+        overrides for the skill of the module the active waypoint belongs to (``_update_reward_cfg``,
+        at each step's start and a reset's end)."""
+        return self.__dict__.get("_reward_cfg") or self.cfg.reward
+
+    def _update_reward_cfg(self) -> None:
+        """Switch ``reward_cfg`` to the active module's skill's settings (``cfg.skill_rewards``)."""
+        if self._skill_reward_cfgs:
+            self._reward_cfg = self._skill_reward_cfgs.get(self._module_skill())
+
     def _module_skill(self) -> str:
         """The skill of the module the active waypoint belongs to (``terrain.modules``), or "" on
         the start pad, the finish or a course without per-skill modules: what training's
         action-noise scale goes by (``info["module_skill"]``)."""
         module = self._waypoint_module(self._target_index)
         return self.terrain.modules[module] if module > 0 else ""
+
+    def _start_driving(self) -> bool:
+        """Rising out of a start pose (``climb_starts.START_POSES``), or within its drive
+        (``EventCfg.start_pose_drive``) while still on the start pad: a first module's own teacher
+        and rewards take over at its first waypoint."""
+        if self._start_pose not in START_POSES:
+            return False
+        if self._start_rise_time is None:
+            return True
+        return self._step_count * self.dt <= self.cfg.events.start_pose_drive and self._waypoint_module(self._target_index) <= 0  # -1: a course without modules
+
+    def _climb_tilt_grace_steps(self) -> int | None:
+        """Steps tipped past the tilt limit tolerated now: the module's ``climb_tilt_grace`` while
+        climbing it (``_climbing``, set by ``_update_height_floor`` this step), else None (the
+        ``recovery_grace_steps`` of everywhere else)."""
+        seconds = self.cfg.termination.climb_tilt_grace.get(self._module_skill()) if self._climbing else None
+        return None if seconds is None else int(round(seconds / self.dt))
+
+    def _drive_points(self) -> tuple[str, ...]:
+        """The ``DRIVE_POINTS`` the active waypoint's module has passed this episode: its on-wall
+        waypoints passed (``WALL_DRIVE_POINTS``), then its staged obstacles' own
+        (``Actor.drive_points``: a ledge's catch, a roll's landing)."""
+        module = self._waypoint_module(self._target_index)
+        if module <= 0:
+            return ()
+        indices = np.flatnonzero(self.terrain.waypoint_modules == module)
+        flags = self.terrain.waypoint_on_wall
+        walls = int(sum(bool(flags[i]) for i in indices if i < self._target_index)) if len(flags) == len(self._waypoints) else 0
+        points = list(WALL_DRIVE_POINTS[:walls])
+        actors = []
+        for i in indices[indices <= self._target_index]:
+            actor = self._staged_for(int(i)) or self._ledge_for(int(i))
+            if actor is not None and actor not in actors:
+                actors.append(actor)
+                points.extend(actor.drive_points(self))
+        return tuple(points)
 
     def _teacher_skill(self) -> str:
         """The skill a distillation teacher's labels go by (``info["teacher_skill"]``):
@@ -2225,6 +3075,10 @@ class ParkourEnv(gym.Env):
         before that the observation is a run's like any other, and procedural_0.0.16, with the
         Climb teacher labelling it one way and the retention teacher every other run another,
         kept its own gait and arrived wrong for the catch (0/40 climbs from a run-up)."""
+        if self._fallen:
+            return GetUpActor.SKILL  # down after a fall: the CatastrophicFall teacher's (TerminationCfg.get_up)
+        if self._start_driving():
+            return "start_pose"  # rising and driving out of a start pose: no teacher's (train.py --retain-skip start_pose)
         skill = self._module_skill()
         if skill == "cat_leap":
             # From the scan's reach before the take-off edge (the user, 2026-11-15): the jump is
@@ -2241,15 +3095,20 @@ class ParkourEnv(gym.Env):
 
     def _action_noise_scale(self) -> float:
         """Training's action-noise scale for the module the active waypoint belongs to
-        (``TerrainCfg.skill_action_noise``); 1 off modules or for skills it leaves out."""
+        (``TerrainCfg.skill_action_noise``), the fall pad's while down after a fall; 1 off modules
+        or for skills it leaves out."""
         scales = self.cfg.terrain.skill_action_noise
-        return float(scales.get(self._module_skill(), 1.0)) if scales else 1.0
+        skill = GetUpActor.SKILL if self._fallen else self._module_skill()
+        return float(scales.get(skill, 1.0)) if scales else 1.0
 
     def _module_kind(self, module: int) -> str:
         """``"level"``, ``"review"`` or ``"preview"`` for module index ``module`` (``level`` when
-        unknown), or ``"stage_<stage>"`` for the ledge a stage start began on."""
+        unknown), ``"stage_<stage>"`` for the ledge a stage start began on, or ``"course_fall"``
+        on a course built for a course fall (practice: no level moves by it)."""
         if self._start_stage is not None and module == self._waypoint_module(self._start_target_index):
             return f"stage_{self._start_stage}"
+        if self._course_fall is not None:
+            return "course_fall"  # a get-up on it, not a test of its level (EventCfg.course_fall_share)
         kinds = self.terrain.module_kinds
         return kinds[module] if 0 <= module < len(kinds) else "level"
 
@@ -2261,7 +3120,7 @@ class ParkourEnv(gym.Env):
         """1 on the step a foot or shin starts touching a hurdle's or climb's face (a ``StepActor``'s
         riser, a contact whose normal is within ``FACE_NORMAL_Z`` of level), else 0; the module is
         noted (``_step_face_hits``) for ``clean_step_skills``."""
-        if not (self.cfg.reward.step_face_touch or self.cfg.clean_step_skills):
+        if not (self.reward_cfg.step_face_touch or self.cfg.clean_step_skills):
             return 0.0
         x = float(self.data.qpos[0])
         steps = [a for a in self._actors if isinstance(a, StepActor) and abs(x - a.riser_x) < 1.5]
@@ -2288,9 +3147,15 @@ class ParkourEnv(gym.Env):
         """Note this episode's attempt at module ``module`` (``_module_results``), and a review
         attempt's in its height band for a skill whose review is drawn by failure."""
         skill, kind = self.terrain.modules[module], self._module_kind(module)
+        passed = passed and module not in self._fell_modules  # a fall there failed it, got up or not
+        if passed:  # the policy's own arrivals on the way were not failures (_save_arrival)
+            for state in self._climb_saved.values():
+                if state.event in self.ARRIVAL_EVENTS:
+                    state.failed = False
         clean = not (skill in self.cfg.clean_step_skills and module in getattr(self, "_step_face_hits", ()))
         # At speed only cleanly (no foot or shin on its face); its level and stages take any pass.
         self._module_results.append((skill, passed, kind, self._at_speed(module, passed and clean)))
+        self._modules_recorded.append((skill, passed))
         bands = self._review_results.get(skill)
         if kind == "review" and bands is not None:
             band = min(int(self.terrain.module_levels[module] * len(bands)), len(bands) - 1)
@@ -2341,8 +3206,8 @@ class ParkourEnv(gym.Env):
         velocity_error_squared = float(np.sum(np.square(self.data.qvel[:2] - desired_velocity)))
         self._velocity_error_sum += np.sqrt(velocity_error_squared)
         speed_toward = float(self.data.qvel[:2] @ (to_target / norm)) if norm > 1e-6 else 0.0
-        if speed > 0.0 and self._speed_skills:  # each module's own, for the skill speed curriculum
-            module = self._waypoint_module(self._target_index)
+        if speed > 0.0 and self._speed_skills and self._target_index not in self._exit_waypoints:
+            module = self._waypoint_module(self._target_index)  # each module's own, for the skill speed curriculum
             if module > 0:
                 covered = self._module_covered.setdefault(module, [0.0, 0.0, 0, 0.0])
                 covered[3] = max(covered[3], speed)  # the command's peak on it (skill_speed_reach)
@@ -2388,14 +3253,25 @@ class ParkourEnv(gym.Env):
 
         reached_goal = self._goal_reached and reached
         self._height_floor = self._update_height_floor(surface_z)
+        stood_up = self._get_up_step(surface_z)  # stood up from a fall: the course's rules again
         low_height = height_above_terrain < self._height_floor
         tilted = upright < self._orientation_limit
         self._bad_height_steps = self._bad_height_steps + 1 if low_height else 0
         self._bad_orientation_steps = self._bad_orientation_steps + 1 if tilted else 0
+        if self._start_pose in START_POSES and self._step_count * self.dt <= cfg.events.start_pose_grace:
+            self._bad_height_steps = self._bad_orientation_steps = 0  # the rise out of a start pose
+        if self._start_pose in START_POSES:  # a crouch's rise; one in stride is up already
+            if self._start_rise_time is None and (height_above_terrain >= GetUpActor.STAND_HEIGHT * cfg.nominal_base_height
+                                                  and upright >= GetUpActor.STAND_UPRIGHT):
+                self._start_rise_time = self._step_count * self.dt  # stood, as the get-up counts it
+            if self._start_x_1s is None and self._step_count * self.dt >= 1.0 - 1e-9:
+                self._start_x_1s = float(self.data.qpos[0] - self._spawn_xy[0])
         air_time_reward, step_ahead, slide_speed, step_asymmetry = self._update_gait_state(
-            to_target / norm if norm > 1e-6 else None, command_speed=speed,
+            to_target / norm if norm > 1e-6 else None, command_speed=speed, own_speed=speed_toward,
         )
+        stride_arms, stride_legs = self._stride_step(speed, supported=not (low_height or tilted), speed_toward=speed_toward)
         height_error = self._height_reward_error(surface_z)
+        fall_rules_off = self._fallen or any(actor.suspends_fall_rules(self) for actor in self._actors)
         terminated, reason = mdp.check(
             cfg.termination,
             height_above_terrain=height_above_terrain,
@@ -2404,10 +3280,14 @@ class ParkourEnv(gym.Env):
             position=tuple(self.root_pos),
             min_course_z=self._min_course_z,
             stall_counter=self._stall_counter,
-            bad_height_steps=self._bad_height_steps,
-            bad_orientation_steps=self._bad_orientation_steps,
+            # Down after a fall, getting up (TerminationCfg.get_up), or in a move made upside down
+            # (StepActor.suspends_fall_rules, a roll): no height or tilt ending.
+            bad_height_steps=0 if fall_rules_off else self._bad_height_steps,
+            bad_orientation_steps=0 if fall_rules_off else self._bad_orientation_steps,
             height_floor=self._height_floor,
             orientation_limit=self._orientation_limit,
+            stall_steps=cfg.termination.get_up_stall_steps if self._fallen else None,
+            orientation_grace_steps=self._climb_tilt_grace_steps(),
         )
         if not terminated:  # a module's own rule, like a sprint's clock
             for actor in self._actors:
@@ -2415,17 +3295,38 @@ class ParkourEnv(gym.Env):
                 if reason:
                     terminated = True
                     break
-        fell = terminated and reason in ("bad_height", "bad_orientation", "fell_off_course")
-        if terminated and cfg.reward.ledge_forfeit and self._on_top_target():
+        # The roll's endings (RollActor.ENDINGS), charged as falls: no_roll, a stiff landing
+        # run on: recovery_roll_0.0.2's first 1.5 h learned to sprint 4.5 m to that free ending
+        # instead of going down (2026-12-05).
+        fell = terminated and (reason in ("bad_height", "bad_orientation", "fell_off_course", *RollActor.ENDINGS) or (
+            reason == "stall" and any(actor.stall_is_fall(self) for actor in self._actors)))
+        # Low and tipped over past the tilt limit at once is a tilt for the get-up: the height rule is
+        # checked first, and a fall on the front sets off both (get_up_tilt_only_skills).
+        fall_reason = "bad_orientation" if reason == "bad_height" and upright < self._orientation_limit else reason
+        if terminated and reason in ("bad_height", "bad_orientation") and self._may_get_up(surface_z, fall_reason):
+            terminated, reason = False, ""  # a fall to get up from: charged as a fall, not an ending
+            self._fall_down(surface_z)
+        if terminated and self.reward_cfg.ledge_forfeit and self._on_top_target():
             # Any ending short of a ledge's top waypoint costs what waiting out the stall would:
             # a fall's penalty, and the ratchets' charges for the steps left on the stall clock.
             fell = True
             stuck += self._ratchets_open * self._stall_steps_left()
         reached_goal = reached_goal and not terminated
-        mantling = any(actor.mantling(self) for actor in self._actors)
+        if stood_up and self._course_fall is not None and not terminated:
+            reached_goal = True  # a course fall's goal: stood up (EventCfg.course_fall_share)
+        # Down after a fall, only getting up counts, as on the specialist's pad (GetUpActor).
+        mantling = self._fallen or any(actor.mantling(self) for actor in self._actors)
+        down = self._fallen or any(isinstance(actor, GetUpActor) and actor.down(self) for actor in self._actors)
+        # Down after a roll, short of the seat (RollActor.turn_paid): the head's forward turn over the course's lateral axis, for roll_turn.
+        roll_turn_rate = 0.0
+        if cfg.reward.roll_turn and any(isinstance(actor, RollActor) and actor.turn_paid(self) for actor in self._actors):
+            roll_turn_rate = RollActor.forward_turn_rate(self)  # positive tumbles forward
+        # The feet's new closest to the hips after a roll (RollActor.tuck_gain), for roll_tuck.
+        tuck_gain = sum(actor.tuck_gain(self) for actor in self._actors
+                        if isinstance(actor, RollActor)) if cfg.reward.roll_tuck else 0.0
 
         terms = mdp.terms(
-            cfg.reward,
+            self.reward_cfg,
             dt=self.dt,
             progress=progress,
             heading_alignment=heading_alignment,
@@ -2450,11 +3351,11 @@ class ParkourEnv(gym.Env):
             feet_step_ahead=step_ahead,
             feet_step_asymmetry=step_asymmetry,
             feet_slide_speed=slide_speed,
-            stumbling=bool(cfg.reward.feet_stumble) and not self._climbing and self._stumbling(),  # a riser is climbed
-            feet_at_edge=self._feet_at_edge() if cfg.reward.feet_edge else 0,
-            feet_clearance=self._feet_clearance(surface_z, lin_vel_local[0]) if cfg.reward.feet_clearance else 0.0,
-            ceiling_overlap=self._ceiling_overlap() if cfg.reward.ceiling_clearance else 0.0,
-            ceiling_touch=self._touching_ceiling() if cfg.reward.ceiling_contact and self._ceiling_geom_ids else False,
+            stumbling=bool(self.reward_cfg.feet_stumble) and not self._climbing and self._stumbling(),  # a riser is climbed
+            feet_at_edge=self._feet_at_edge() if self.reward_cfg.feet_edge else 0,
+            feet_clearance=self._feet_clearance(surface_z, lin_vel_local[0]) if self.reward_cfg.feet_clearance else 0.0,
+            ceiling_overlap=self._ceiling_overlap() if self.reward_cfg.ceiling_clearance else 0.0,
+            ceiling_touch=self._touching_ceiling() if self.reward_cfg.ceiling_contact and self._ceiling_geom_ids else False,
             ledge_stuck=stuck,
             ledge_gain=ratchet_gain,
             mantling=mantling,
@@ -2463,18 +3364,28 @@ class ParkourEnv(gym.Env):
             ledge_milestone=any(actor.milestone(self) for actor in self._actors),
             grip_spread=self._grip_spread(),
             hand_reach=self._hand_reach(),
-            arm_reach=self._joint_reach("arms", cfg.reward.ledge_arms),
-            leg_reach=self._joint_reach("legs", cfg.reward.ledge_legs),
+            arm_reach=self._joint_reach("arms", self.reward_cfg.ledge_arms),
+            leg_reach=self._joint_reach("legs", self.reward_cfg.ledge_legs),
             tracking=self._motion_tracking(),
-            head_touch=bool(cfg.reward.head_contact) and self._touching_terrain(self._head_geom_ids),
-            impact_excess=self._body_impact_excess() if cfg.reward.body_impact else 0.0,
-            foot_wall_excess=self._foot_wall_impact_excess() if cfg.reward.foot_wall_impact else 0.0,
+            root_tracking=self._motion_root_tracking(),
+            head_touch=bool(self.reward_cfg.head_contact) and self._touching_terrain(self._head_geom_ids),
+            impact_excess=self._body_impact_excess() if self.reward_cfg.body_impact else 0.0,
+            foot_wall_excess=self._foot_wall_impact_excess() if self.reward_cfg.foot_wall_impact else 0.0,
             wall_push=self._wall_push(),
             push_work=self._push_work(),
             knee_reach=self._knee_reach(),
             step_touch=self._step_face_touch(),
+            plant_speed=self._plant_speed,
+            touchdown_reach=self._touchdown_reach(),
+            down=down,
+            roll_turn_rate=roll_turn_rate,
+            tuck_gain=tuck_gain,
+            stride_arms=stride_arms,
+            stride_legs=stride_legs,
+            grip_arm_use=self._grip_arm_use(),
             supported=not (low_height or tilted),
         )
+        self._plant_speed = 0.0  # paid this step
         self._prev_action = action.copy()
         if reached_goal:
             terminated = True
@@ -2513,7 +3424,7 @@ class ParkourEnv(gym.Env):
         if hits is None:
             return 0.0
         points = self.cfg.observation.scan_points
-        low, high = self.cfg.reward.feet_clearance_window if window is None else window
+        low, high = self.reward_cfg.feet_clearance_window if window is None else window
         near = (points[:, 0] >= low - 1e-9) & (points[:, 0] <= high + 1e-9) & (np.abs(points[:, 1]) <= lateral + 1e-9)
         return max(0.0, float(hits[near, 2].max()) - floor_z) if near.any() else 0.0
 
@@ -2530,7 +3441,7 @@ class ParkourEnv(gym.Env):
     def _feet_clearance(self, surface_z: float, forward_speed: float) -> float:
         """Summed swing-foot lift as a share of the obstacle ahead plus a margin (see
         ``RewardCfg.feet_clearance``); 0 without an obstacle ahead or forward motion."""
-        reward = self.cfg.reward
+        reward = self.reward_cfg
         floor_z = self._floor_z(surface_z)
         if not np.isfinite(floor_z) or forward_speed < 0.2:
             return 0.0
@@ -2545,6 +3456,76 @@ class ParkourEnv(gym.Env):
             bottom = min(float(self.data.geom_xpos[g, 2] - self.model.geom_rbound[g]) for g in geoms)
             total += float(np.clip((bottom - floor_z) / target, 0.0, 1.0))
         return total
+
+    def _reset_get_up(self) -> None:
+        """No fall to get up from yet this episode (``TerminationCfg.get_up``)."""
+        self._fallen = False  # down after a fall, getting up: height and tilt rules off, the get-up teacher's
+        self._fallen_at = 0  # the step it fell
+        self._fallen_stood = 0  # steps in a row it has stood since
+        self._fell_modules: set[int] = set()  # modules it fell on: failed for the curriculum, got up or not
+        self._get_up_waypoints = None  # what the observation shows for waypoints while down (_fall_down)
+        self._get_up_falls = 0
+        self._get_up_times: list[float] = []  # seconds from each fall to standing ``get_up_hold``
+
+    def _may_get_up(self, surface_z: float, reason: str = "bad_height") -> bool:
+        """Whether a fall here, ended by ``reason``, is one to get up from (``TerminationCfg.get_up``),
+        not an ending: not where lying low is part of the move or getting up cannot work. Under a
+        roof and as long after as its relaxed floor lasts (a tunnel, an air vent:
+        ``_update_height_floor``), on a climb (an actor's ``relaxes_posture`` or ``mantling``), on the
+        modules ``get_up_exempt_skills`` names, and in a pit (``get_up_pit_depth`` below the floor of
+        the waypoints either side). A tilt on the modules ``get_up_tilt_only_skills`` names is one to
+        get up from under their roof too."""
+        term = self.cfg.termination
+        if not term.get_up or self._climbing:
+            return False
+        tilt_only = reason == "bad_orientation" and self._module_skill() in term.get_up_tilt_only_skills
+        if not tilt_only and min(self._steps_since_ceiling, self._steps_since_low_ceiling) <= term.ceiling_relief_steps:
+            return False
+        if any(actor.mantling(self) or actor.relaxes_posture(self) for actor in self._actors):
+            return False
+        if not tilt_only and self._module_skill() in term.get_up_exempt_skills:
+            return False
+        last = len(self._waypoints) - 1
+        floor = min(float(self._waypoints[min(max(self._target_index - offset, 0), last)][2]) for offset in (0, 1))
+        return bool(np.isfinite(surface_z)) and surface_z >= floor - term.get_up_pit_depth
+
+    def _fall_down(self, floor_z: float | None = None) -> None:
+        """A fall to get up from (``_may_get_up``): the height and tilt rules off until it stands,
+        the stall clock started afresh, and the module it fell on failed for the curriculum. The
+        observation's waypoints are the pad's while down (``GetUpActor.SEEN_WAYPOINTS`` ahead of
+        where it fell, toward the active waypoint, on the floor ``floor_z``), as the teacher saw them."""
+        self._fallen, self._fallen_at, self._fallen_stood = True, self._step_count, 0
+        if floor_z is None or not np.isfinite(floor_z):
+            floor_z = self._terrain_height_below(self.root_pos[:2], self.root_pos[2] + 0.1)
+        here = self.root_pos[:2].copy()
+        toward = self._target()[:2] - here
+        norm = float(np.linalg.norm(toward))
+        toward = toward / norm if norm > 1e-6 else np.array([1.0, 0.0])
+        self._get_up_waypoints = np.array([[*(here + ahead * toward), floor_z] for ahead in GetUpActor.SEEN_WAYPOINTS])
+        self._get_up_falls += 1
+        self._reset_pose_score(-1)  # a step's poses (the climb's, the hurdle's) scored afresh once up
+        self._stall_counter = 0
+        self._best_distance = self._distance_to_target()
+        module = self._waypoint_module(self._target_index)
+        if module > 0:
+            self._fell_modules.add(module)
+
+    def _get_up_step(self, surface_z: float) -> bool:
+        """While fallen: count the steps standing (``GetUpActor.standing_on`` the floor below),
+        and after ``get_up_hold`` s of them hand back to the course's rules, its rewards and the
+        student's own moves, with a fresh stall clock to get going. True on the step it does."""
+        if not self._fallen:
+            return False
+        self._fallen_stood = self._fallen_stood + 1 if np.isfinite(surface_z) and GetUpActor.standing_on(self, surface_z) else 0
+        if self._fallen_stood * self.dt >= self.cfg.termination.get_up_hold - 1e-9:
+            self._fallen = False
+            self._get_up_times.append((self._step_count - self._fallen_at) * self.dt)
+            self._bad_height_steps = self._bad_orientation_steps = 0
+            self._stall_counter = 0
+            self._best_distance = self._distance_to_target()
+            self._reset_pose_score(-1)
+            return True
+        return False
 
     def _update_height_floor(self, surface_z: float) -> float:
         """Lowest healthy root height above the terrain this step, for the height termination
@@ -2614,7 +3595,7 @@ class ParkourEnv(gym.Env):
     def _height_reward_error(self, surface_z: float) -> float:
         """Torso height above the ground holding it up, less its standing height (``base_height``,
         ``base_height_low``); 0 when airborne."""
-        reward = self.cfg.reward
+        reward = self.reward_cfg
         if not (reward.base_height or reward.base_height_low) or not np.isfinite(surface_z):
             return 0.0
         surface_z = self._support_surface_z()
@@ -2630,7 +3611,7 @@ class ParkourEnv(gym.Env):
         if ceiling is not None:
             top_above_root = self._robot_top_z() - self.root_pos[2]
             target_height = min(target_height, max(
-                0.0, ceiling - surface_z - top_above_root - self.cfg.reward.base_height_clearance_margin,
+                0.0, ceiling - surface_z - top_above_root - self.reward_cfg.base_height_clearance_margin,
             ))
         return target_height
 
@@ -2659,7 +3640,7 @@ class ParkourEnv(gym.Env):
         ceiling = self._ceiling_z(surface_z)
         if ceiling is None:
             return 0.0
-        return max(0.0, self._robot_top_z() - (ceiling - self.cfg.reward.base_height_clearance_margin))
+        return max(0.0, self._robot_top_z() - (ceiling - self.reward_cfg.base_height_clearance_margin))
 
     def observation_slices(self) -> dict[str, slice]:
         """Where each observation term sits in one frame of the observation, as the policy sees it."""
@@ -2704,7 +3685,10 @@ class ParkourEnv(gym.Env):
         if cfg.waypoint_command:
             command = []
             for offset in range(self.cfg.waypoint_lookahead):
-                delta = self._target(offset) - self.root_pos
+                # Down after a fall: the pad's waypoints, as the get-up teacher saw them (_fall_down).
+                target = (self._get_up_waypoints[min(offset, len(self._get_up_waypoints) - 1)] if self._fallen
+                          else self._target(offset))
+                delta = target - self.root_pos
                 command.append(rot.T @ delta)
             add("waypoint_command", np.concatenate(command))
         if cfg.speed_command:
@@ -2830,6 +3814,8 @@ class ParkourEnv(gym.Env):
             "action_noise_scale": self._action_noise_scale(),
             "module_skill": self._module_skill(),
             "teacher_skill": self._teacher_skill(),
+            "wall_plant": getattr(self, "_wall_planted", False),
+            "drive_points": self._drive_points(),
         }
         taught = self._motion_action()
         if taught is not None:
@@ -2841,14 +3827,40 @@ class ParkourEnv(gym.Env):
         if reason:
             info["episode_reward_terms"] = dict(self._episode_terms)
             info["avg_speed"] = self._episode_speed_sum / max(self._step_count, 1)
-            if self._knee_up_best is not None:  # how far a knee got up and onto a ledge's top
-                info["knee_up"] = self._knee_up_best
-                info["knee_up_from"] = self._start_stage or self._stage_set.run_in
+            for key, best in (("knee_up", self._knee_up_best), ("foot_up", self._foot_up_best)):
+                if best is not None:  # how far a knee got up and onto a ledge's top, a foot up its face
+                    info[key] = best
+                    info["climb_from"] = self._start_stage or self._stage_set.run_in
             if self.cfg.ledge_grip:  # how much the hands gripped a ledge's top
                 ledges = [actor for actor in self._actors if isinstance(actor, LedgeActor)]
                 info["grip_share"] = sum(ledge.grip_steps for ledge in ledges) / max(self._step_count, 1)
             if self._episode_height_samples:
                 info["avg_height"] = self._episode_height_sum / self._episode_height_samples
+            gait = self._gait
+            if gait["steps"]:  # how it ran, at run_pose_min_speed and up (train.py gait/*)
+                info["gait_cadence"] = 60.0 * gait["touchdowns"] / (gait["steps"] * self.dt)
+                info["gait_flight_share"] = gait["flight"] / gait["steps"]
+                if gait["step_count"]:
+                    info["gait_step_length"] = gait["step_sum"] / gait["step_count"]
+                if gait["scored"]:
+                    info["gait_arm_pose"] = gait["arms"] / gait["scored"]
+                    info["gait_leg_pose"] = gait["legs"] / gait["scored"]
+            if self._get_up_falls:  # falls got up from (TerminationCfg.get_up; train.py progress/get_up_*)
+                info["get_up_falls"] = float(self._get_up_falls)
+                info["get_up_share"] = len(self._get_up_times) / self._get_up_falls
+                if self._get_up_times:
+                    info["get_up_seconds"] = float(np.mean(self._get_up_times))
+            if self._start_pose in START_POSES:  # how a start pose's rise went (train.py progress/start_*)
+                info["start_risen"] = float(self._start_rise_time is not None)
+                info["start_blocks"] = float(self._start_blocks)
+                if self._start_rise_time is not None:
+                    info["start_rise_time"] = self._start_rise_time
+                if self._start_x_1s is not None:
+                    info["start_x_1s"] = self._start_x_1s
+                if self._start_steps:  # the drive's steps: how long, how often (a patter is short and quick)
+                    info["start_step_length"] = float(np.mean(self._start_steps))
+                    driven = min(self._step_count * self.dt, max(self.cfg.events.start_pose_drive, self._start_rise_time or 0.0))
+                    info["start_step_rate"] = len(self._start_steps) / max(driven, self.dt)
             if self._skill_difficulty:
                 info["skill_difficulty"] = dict(self._skill_difficulty)
                 if not self._episode_credited:
@@ -2862,16 +3874,31 @@ class ParkourEnv(gym.Env):
                         info["skill_speed"] = dict(self._skill_speed)
                         info["module_speed_results"] = [
                             (s, fast) for s, _, k, fast in self._module_results if k == "level" and fast is not None]
+            if self._start_arrival is not None:  # how the policy's own arrivals do (StageSet.arrivals)
+                info["arrival_results"] = [(kind[len("stage_"):], passed) for _, passed, kind, _ in self._module_results
+                                           if kind == f"stage_{self._start_arrival}"]
+            if self._arrival_starts:
+                info["arrivals_kept"] = {stage: len(starts) for stage, starts in self._arrival_starts.items()}
             if self.cfg.events.climb_stage_share:
                 info["climb_stage_frontier"] = self._climb_stages.stages.index(self._climb_stages.frontier)
+            if self.cfg.events.get_up_assist:
+                info["assist"] = self._assist
             if not self._zero_command and not (self._skill_difficulty and self._episode_credited):
                 self._update_curriculum(info["course_completion"], success=info["is_success"])
             self._episode_credited = True  # each module result counts once per episode
+        # The module attempts ended since the last info, passed or not (a teacher's hand-back's outcome, SymmetricPPO).
+        info["modules_recorded"], self._modules_recorded = self._modules_recorded, []
         return info
 
     def _clip_difficulty(self, difficulty: float) -> float:
         low, high = self.cfg.terrain.difficulty_range
         return round(float(np.clip(difficulty, low, high)), 6)
+
+    def _skill_level(self, skill: str, level: float) -> float:
+        """``level`` for ``skill`` within the difficulty range and at its ``skill_level_floor`` or
+        more: where a skill starts, is restored to (a resumed checkpoint's lower level rises to the
+        floor at once) and is demoted to."""
+        return max(self._clip_difficulty(level), self.cfg.terrain.skill_level_floor.get(skill, 0.0))
 
     def _mean_skill_difficulty(self) -> float:
         """The course's difficulty under per-skill levels: their mean, weighted by the task's
@@ -2909,12 +3936,17 @@ class ParkourEnv(gym.Env):
         if isinstance(difficulty, dict) and "climb_stage" in difficulty:
             difficulty = dict(difficulty)
             difficulty.pop("climb_stage")  # the stages a checkpoint before climb_0.0.2 had opened; all are open now
+        if isinstance(difficulty, dict) and "assist" in difficulty:
+            difficulty = dict(difficulty)
+            if self.cfg.events.get_up_assist:  # the get-up's assist as saved, within its start
+                self._assist = float(np.clip(difficulty["assist"], 0.0, self.cfg.events.get_up_assist))
+            difficulty.pop("assist")
         if self._skill_difficulty:
             levels = difficulty if isinstance(difficulty, dict) else dict.fromkeys(self._skill_difficulty, difficulty)
             speeds = {key[len("speed:"):]: value for key, value in levels.items() if key.startswith("speed:")}
             for skill, level in levels.items():
                 if skill in self._skill_difficulty:
-                    self._skill_difficulty[skill] = self._clip_difficulty(level)
+                    self._skill_difficulty[skill] = self._skill_level(skill, level)
             # Speed levels: as saved, else (an older checkpoint, a new skill, a level set by hand)
             # the skill's cap at its level, where it starts.
             for skill in self._speed_skills:
@@ -2941,6 +3973,8 @@ class ParkourEnv(gym.Env):
             return self._difficulty
         state = dict(self._skill_difficulty)
         state.update({f"speed:{skill}": speed for skill, speed in self._skill_speed.items()})
+        if self.cfg.events.get_up_assist:
+            state["assist"] = self._assist  # the get-up's assist, a share of the robot's weight
         return state
 
     def _speed_cap(self, skill: str) -> float:
@@ -2982,6 +4016,56 @@ class ParkourEnv(gym.Env):
             level = self._skill_difficulty[skill] if skill in self._skill_difficulty else self.terrain.difficulty
             cap = cap[0] + (cap[1] - cap[0]) * float(np.clip(level, 0.0, 1.0))
         return float(cap)
+
+    def _sprint_exits(self, rng) -> None:
+        """The sprints in ``_waypoint_speeds``: the start pad's waypoint (owner 0) at ``start_speed``,
+        each module's exit at ``module_exit_speed`` (its last waypoint, for a module of two or more;
+        they go in ``_exit_waypoints``) and the finish (owner -1) at ``finish_speed``, each within
+        ``sprint_jitter`` (exactly at its default 0)."""
+        speeds, owners, cfg = self._waypoint_speeds, self.terrain.waypoint_modules, self.cfg
+        if len(owners) != len(speeds):
+            return
+
+        def sprint(speed: float) -> float:
+            return speed * rng.uniform(1.0 - cfg.sprint_jitter, 1.0 + cfg.sprint_jitter) if cfg.sprint_jitter else speed
+
+        if cfg.start_speed is not None and owners[0] == 0:
+            speeds[0] = sprint(cfg.start_speed)
+        if cfg.module_exit_speed is not None:
+            for i in range(1, len(owners) - 1):
+                if owners[i] > 0 and owners[i - 1] == owners[i] != owners[i + 1]:
+                    speeds[i] = sprint(cfg.module_exit_speed)
+                    self._exit_waypoints.add(i)
+        if cfg.finish_speed is not None and owners[-1] == -1:
+            speeds[-1] = sprint(cfg.finish_speed)
+
+    def _course_module_speeds(self, rng) -> dict[int, float]:
+        """``course_speed_range``'s speed for each module on the course (by its index in
+        ``terrain.modules``), drawn from the range; key 0 is the whole course's when it has none."""
+        owners = self.terrain.waypoint_modules
+        modules = list(dict.fromkeys(int(owner) for owner in owners if owner > 0)) or [0]
+        ranges = self.cfg.course_skill_speed_ranges
+        return {module: float(rng.uniform(*ranges.get(self.terrain.modules[module] if module else "",
+                                                      self.cfg.course_speed_range)))
+                for module in modules}
+
+    def _course_speed_draw(self, rng) -> np.ndarray:
+        """``course_speed_range``'s commands: each module's speed (``_course_speeds``; the start pad
+        takes the first module's, the finish the last's), then each waypoint's within
+        ``course_speed_jitter`` of its module's, clipped to the range."""
+        low, high = self.cfg.course_speed_range
+        owners = list(self.terrain.waypoint_modules)
+        if len(owners) != len(self._waypoints):
+            owners = [0] * len(self._waypoints)
+        drawn = self._course_speeds
+        modules = list(drawn)
+        course, last = drawn[modules[0]], drawn[modules[-1]]
+        base = np.array([drawn.get(o, course) if o > 0 else (last if o < 0 else course) for o in owners])
+        jitter = self.cfg.course_speed_jitter
+        ranges = self.cfg.course_skill_speed_ranges
+        lows, highs = np.array([ranges.get(self.terrain.modules[o], (low, high)) if o > 0 else (low, high)
+                                for o in owners], dtype=float).T
+        return np.clip(base * rng.uniform(1.0 - jitter, 1.0 + jitter, size=len(base)), lows, highs)
 
     def _module_speed_commands(self, rng) -> np.ndarray:
         """Each waypoint's speed command: its module's speed level (or, ``skill_speed_slow_share`` of
@@ -3038,13 +4122,36 @@ class ParkourEnv(gym.Env):
                 level = self._clip_difficulty(level + cfg.difficulty_step)
             elif rate < cfg.skill_demote_rate:
                 level = self._clip_difficulty(level - cfg.difficulty_step)
-            level = max(level, cfg.skill_level_floor.get(skill, 0.0))
+            level = self._skill_level(skill, level)
             if level != self._skill_difficulty[skill]:
                 self._skill_difficulty[skill] = level
                 window.clear()
                 if skill in self._speed_results:  # its attempts at speed were on the old level
                     self._speed_results[skill].clear()
+        self._update_assist()
         self._difficulty = self._mean_skill_difficulty()
+
+    def _update_assist(self) -> None:
+        """Anneal the get-up's assist (``EventCfg.get_up_assist``) by this episode's get-ups, every
+        start counted (stage or not), as a skill's level moves: ``get_up_assist_step`` of the robot's
+        weight less once a full window (``skill_window``) stood up at ``skill_promote_rate``, as much
+        more (to its start at most) under ``skill_demote_rate``."""
+        events, terrain = self.cfg.events, self.cfg.terrain
+        if not events.get_up_assist:
+            return
+        for skill, passed, _, _ in self._module_results:
+            if skill != GetUpActor.SKILL:
+                continue
+            self._assist_results.append(passed)
+            if len(self._assist_results) < terrain.skill_window:
+                continue
+            rate = sum(self._assist_results) / len(self._assist_results)
+            if rate >= terrain.skill_promote_rate and self._assist > 0.0:
+                self._assist = max(0.0, round(self._assist - events.get_up_assist_step, 6))
+                self._assist_results.clear()
+            elif rate < terrain.skill_demote_rate and self._assist < events.get_up_assist:
+                self._assist = min(events.get_up_assist, round(self._assist + events.get_up_assist_step, 6))
+                self._assist_results.clear()
 
     def _at_speed(self, module: int, passed: bool) -> bool | None:
         """Whether a module attempt counts as passed at speed for the skill speed curriculum:
@@ -3052,18 +4159,24 @@ class ParkourEnv(gym.Env):
         ``skill_speed_gap`` m/s of it. None, counting neither way, when it asked for none (a
         zero-command episode), on a slow module (``skill_speed_slow_share``), or when the speed
         profile's command never reached ``skill_speed_reach`` of the module's target: then the robot
-        was not asked for its speed level, and passing says nothing about it."""
+        was not asked for its speed level, and passing says nothing about it.
+
+        A skill in ``skill_speed_at_plant`` is judged at its curve plant instead (``_curve_plant``):
+        at speed if the first foot on the curve lands moving on at its share of the module's
+        target speed or more, passed or not; not if it never got there."""
         if not self._speed_skills or module in getattr(self, "_slow_modules", ()):
             return None
         covered, asked, steps, peak = (list(self._module_covered.get(module, ())) + [0.0, 0.0, 0, 0.0])[:4]
         if asked <= 0.0:
             return None
-        if self.cfg.skill_speed_reach:
-            owners = self.terrain.waypoint_modules
-            target = max((float(self._waypoint_speeds[i]) for i, owner in enumerate(owners) if owner == module),
-                         default=0.0)
-            if peak < self.cfg.skill_speed_reach * target - 1e-9:
-                return None
+        owners = self.terrain.waypoint_modules
+        target = max((float(self._waypoint_speeds[i]) for i, owner in enumerate(owners)
+                      if owner == module and i not in self._exit_waypoints), default=0.0)  # not its sprint out
+        if self.cfg.skill_speed_reach and peak < self.cfg.skill_speed_reach * target - 1e-9:
+            return None
+        share = self.cfg.skill_speed_at_plant.get(self.terrain.modules[module])
+        if share is not None:
+            return self._curve_plant_speeds.get(module, -np.inf) >= share * target
         close = (asked - covered) / steps <= self.cfg.skill_speed_gap
         return bool(passed and covered / asked >= self.cfg.skill_speed_covered and close)
 

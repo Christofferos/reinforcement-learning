@@ -151,7 +151,8 @@ def test_checkpoints_save_and_restore_per_skill_levels(tmp_path):
         train.state_path(checkpoint).write_text(json.dumps({"num_timesteps": 100, "difficulties": [0.7, 0.75]}))
         assert train.restore_difficulties(venv, checkpoint, num_envs=2) == [0.7, 0.75]
         skills = lambda env: {k: v for k, v in env.curriculum_state().items() if not k.startswith("speed:")}
-        assert set(skills(real[0]).values()) == {0.7} and set(skills(real[1]).values()) == {0.75}
+        assert set(skills(real[0]).values()) == {0.7, 1.0} and set(skills(real[1]).values()) == {0.75, 1.0}
+        assert real[0].curriculum_state()["ledge"] == 1.0  # its skill_level_floor (procedural_0.0.39)
         real[0].set_difficulty({"hurdle": 0.55})
         callback = train.ProgressCallback(tmp_path, None, eval_every=1000)
         callback.model = SimpleNamespace(num_timesteps=200, get_env=lambda: venv)

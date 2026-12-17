@@ -20,8 +20,15 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
+
+from .get_up_poses import GET_UP_POSES
+from .recovery_roll_poses import RECOVERY_ROLL_POSES
+from .run_poses import RUN_POSES as _RUN_POSES
+from .start_poses import START_POSES as _START_POSES
+from .vertical_ramp_poses import VERTICAL_RAMP_POSES
 
 
 @dataclass
@@ -42,21 +49,33 @@ class ClimbState:
     """Saved over the open pit of a climb started there (``OVER_PIT``), so started from again
     over it. climb_0.0.7 replayed hang states with the floor back: the hips sank up to 15 cm into
     it, 150-550 body weights every step until the stall, -70k to -250k body_impact an episode."""
+    pit: float | None = None
+    """Metres of pit after the obstacle's face it was saved over (the wall run's arrivals), or None:
+    ``ClimbStarts.sample`` then draws it only for a pit within ``pit_tolerance`` of that."""
     step: int | None = None
     """A recorded move's control steps from its start to this state, None where not recorded: what
     ``motion_tracking`` times the move's later states by, after a start from this one."""
+    turn: float | None = None
+    """A reference clip's state's head angle (``keyframe_clip.head_angle``) unwrapped along the clip
+    from its first pose, None elsewhere: what a roll started here has turned already
+    (``RollActor.turn``); the shoulder's stretch is past head-down, which the angle alone wraps to
+    below 0 (2026-12-09)."""
 
 
 class ClimbStarts:
     """A bounded buffer of ``ClimbState`` s, sampled for a ledge of about the same height."""
 
-    def __init__(self, capacity: int = 256, failure_weight: float = 3.0, rise_tolerance: float = 0.02):
+    def __init__(self, capacity: int = 256, failure_weight: float = 3.0, rise_tolerance: float = 0.02,
+                 pit_tolerance: float = 0.15):
         self.states: deque[ClimbState] = deque(maxlen=capacity)
         self.failure_weight = failure_weight
         """How much more often a failed climb's state is drawn than a passed one's."""
         self.rise_tolerance = rise_tolerance
         """Metres a saved ledge's height may differ from the new one's: the state is placed
         against the top, so the feet start up to this far off the floor."""
+        self.pit_tolerance = pit_tolerance
+        """Metres a saved state's pit may differ from the new one's: a wall run's pit varies ~0.1 m
+        within a level, its plant sits by the pit's start and its landing moves with the far edge."""
 
     def __len__(self) -> int:
         return len(self.states)
@@ -65,9 +84,11 @@ class ClimbStarts:
         self.states.append(state)
         return state
 
-    def sample(self, rng: np.random.Generator, rise: float) -> ClimbState | None:
-        """A state saved on a ledge within ``rise_tolerance`` of ``rise``, or None if there is none."""
-        matches = [s for s in self.states if abs(s.rise - rise) <= self.rise_tolerance]
+    def sample(self, rng: np.random.Generator, rise: float, pit: float | None = None) -> ClimbState | None:
+        """A state saved on a ledge within ``rise_tolerance`` of ``rise`` (and a pit within
+        ``pit_tolerance`` of ``pit``, for one saved over a pit), or None if there is none."""
+        matches = [s for s in self.states if abs(s.rise - rise) <= self.rise_tolerance and (
+            s.pit is None or pit is None or abs(s.pit - pit) <= self.pit_tolerance)]
         if not matches:
             return None
         weights = np.array([self.failure_weight if s.failed else 1.0 for s in matches])
@@ -826,8 +847,9 @@ class ClimbStages:
 
     def sample(self, rng: np.random.Generator) -> str:
         if self.focus:
-            if rng.random() >= self.focus_share:
-                rest = [stage for stage in self.stages if stage not in self.focus]
+            # A focus on every stage (the double wall run's first wall, 2026-11-29) has no rest.
+            rest = [stage for stage in self.stages if stage not in self.focus]
+            if rest and rng.random() >= self.focus_share:
                 return rest[int(rng.integers(len(rest)))]
             frontier = self.frontier
             others = [stage for stage in self.focus if stage != frontier]
@@ -929,11 +951,69 @@ class StageSet:
     0.6, 0.7, 0.8, 0.95 and 1.0 rungs, against the 1.35 a plant needs (``ParkourEnv.
     WALL_ROOT_OVER``). Mid-blend the stance leg is nearly straight with the push still to make;
     blending the speed ahead of the posture (its share's square root) left 0.4 at 1.324."""
+    arrivals: dict[str, str] = field(default_factory=dict)
+    """Stages also started from the policy's own arrivals there (``ParkourEnv._save_arrival``):
+    stage to the event that saves one, ``"touchdown"`` (the pose's planted foot landing within
+    ``ParkourEnv.ARRIVAL_WINDOW`` of where the pose has it, the other in the air; on an obstacle
+    started either way round, either foot, the other's arrival mirrored) or ``"plant"`` (the wall
+    waypoint counting, or the vertical ramp's first foot on its curve, ``ParkourEnv._curve_plant``),
+    on an episode started before that stage; several stages may share an event. ``arrival_share`` of the
+    stage's starts come from them once some are kept, failed ones drawn more (``ClimbStarts``). The
+    wall run (2026-11-26): through 0.0.18 every hand-off between a hand-made start and a state the
+    policy reached itself failed (the push's start in 0.0.17, the plant and the take-off in 0.0.18),
+    the policy finishing only within its starts' jitter of them."""
+    arrival_speed: dict[str, float] = field(default_factory=dict)
+    """Stages whose arrivals need this share of the speed their module asks (``ParkourEnv.
+    _module_speed``, its speed level) or more (``ParkourEnv._arrives_fast``), in place of
+    ``ParkourEnv.ARRIVAL_SPEED_SHARE`` of the pose's (a touchdown's) or none (a plant's). The
+    vertical ramp's entry (2026-12-01): its run-up's speed level starts at 3.0 m/s, and
+    vertical_ramp_0.0.3's robot stalled low on the curve from plants that slow. Until 2026-12-02 a
+    share of the pose's own speed, made for the first plan's 4.5-5.5 m/s: at the 3.2 m lip 4.24 m/s,
+    which vertical_ramp_0.0.5's plants (3.5-4.3 at a 4.3 m/s level) seldom made."""
+    arrival_share: float = 0.5
+    """The share of an ``arrivals`` stage's starts drawn from the policy's own arrivals."""
+    arrival_only: tuple[str, ...] = ()
+    """``arrivals`` stages started only from the policy's own arrivals once some are kept, their
+    hand-made pose only before (``arrival_share`` 1 for them)."""
+    stance: dict[str, str] = field(default_factory=dict)
+    """Stages whose planted foot (a ``foot_bodies`` name) is not their lowest, which
+    ``ParkourEnv._planted_foot`` takes otherwise: up the vertical ramp's curve the swing foot hangs
+    lower on it than the one standing on it."""
+    focus_share: float = 0.8
+    """``ClimbStages.focus_share``: the share of the starts on ``focus``."""
     jitter: dict[str, tuple[float, float]] = field(default_factory=dict)
     """Stages jittered more than ``reset_noise_scale`` / ``stage_yaw_range`` say: (joint noise, yaw
     range), radians (``ParkourEnv._jitter_stage_pose``). The wall run's run-up, last stride and
     take-off, off the wall, turned too (2026-11-22): wall_run_0.0.8's push worked from a narrow
     set of take-off postures, failing from one turned 5 deg less with joints 0.3 rad off."""
+    variants: dict[str, tuple[ClimbState, ...]] = field(default_factory=dict)
+    """Stages also started from these states in place of their hand-made pose, ``variant_share`` of
+    their starts, one drawn evenly (``ParkourEnv._stage_pose``): the get-up's falls recorded from
+    other tasks' policies and its limp drops, each under the start its posture is nearest
+    (``scripts/make_fall_starts.py``). Their passes count as the stage's."""
+    variant_share: float = 0.6
+    """The share of a ``variants`` stage's starts drawn from its variants."""
+    heading_free: bool = False
+    """Scored (``stage_pose``) about the root's own place and in whichever heading fits each pose
+    best (``ParkourEnv._pose_distances``), not from the obstacle's riser and the course's heading:
+    the get-up, whose robot lies and stands up facing any way, a little off its spot."""
+    reach_floor: float = 0.0
+    """Metres within which a stage pose counts reached (``stage_pose``) however near its neighbours
+    on the path are (``ParkourEnv._pose_reach``; otherwise half the distance to the nearer). The
+    get-up's (2026-12-02): its face-down poses lie 0.17-0.24 m apart, so their reach was
+    0.08-0.12 m, and catastrophic_fall_0.0.1's own side, prone, push-up and hands and knees came no
+    nearer than 0.18-0.26 m. No stage between the start and standing ever counted, and the score,
+    two-sided, then only paid closing on the start's next pose, against the rest of the route."""
+    clip: tuple[str, ...] = ()
+    """Poses, in order, a kinematic reference clip runs through (``keyframe_clip``; imitation, the
+    user 2026-12-09): each stage's starts along a recorded move (``EventCfg.stage_motion_share``) are
+    its stretch of the clip, and after one the whole rest of the clip is tracked
+    (``RewardCfg.motion_tracking``, ``motion_tracking_root``). The recovery roll's, from the drop to
+    standing: no run had got the head over."""
+    clip_recorded_at: float | None = None
+    """The rise (the roll's drop) a move recorded out of one of the clip's poses (``step_motions.
+    STEP_MOTIONS``, every step) was made at: from that pose on the clip is the recorded move, shifted
+    to the pose's place at the clip's own rise (``ParkourEnv._clip``). None: kinematic throughout."""
 
     @property
     def laddered(self) -> set[str]:
@@ -1111,7 +1191,8 @@ WALL_RUN = StageSet(
     planted=("wall_run_up", "wall_last_stride", "wall_takeoff"),
     pit_made=WALL_RUN_POSE_PIT, stretched=("wall_plant", "wall_stride", "wall_cross"),
     beyond=("wall_push", "wall_land"), starts_ahead=True, lateral=True, start_x={"wall_run_up": (-3.0, -1.1)},
-    focus=("wall_takeoff", "wall_last_stride", "wall_run_up"),
+    focus=("wall_plant", "wall_takeoff", "wall_last_stride", "wall_run_up"), focus_share=0.9,
+    arrivals={"wall_last_stride": "touchdown", "wall_plant": "plant"},
     jitter={stage: (0.05, 0.1) for stage in ("wall_run_up", "wall_last_stride", "wall_takeoff")},
 )
 """The wall run (2026-11-19, the user): its six poses from the take-off to the landing, every one
@@ -1139,7 +1220,377 @@ onto the wall instead (``step_motions.STEP_MOTIONS``, scripts/make_step_motions.
 state first: its pose ladder (0, 0.2, 0.8, 0.9, 0.95, 1.0) retired. 0.0.13 passed 14-16/16 from
 0.8 up, given most of the take-off's push, and 0/16 from 0.2 and the pose itself after 5 h there,
 lifting the planted foot unpushed; nothing between could plant, the posture's leg straightening
-ahead of the speed. Each recorded state has the posture and speed the push really has there."""
+ahead of the speed. Each recorded state has the posture and speed the push really has there.
+From 2026-11-26 (wall_run_0.0.19) the last stride and the plant also start from the policy's own
+arrivals there (``arrivals``): its run-up's touchdowns, taught the recorded push from them, and
+its own plants, from which 0.0.18 fell off the wall. The plant joins the focus, 90% of the starts
+(``focus_share``; 80% until then), so it is the frontier while its own plants fail."""
+WALL_RUN_DOUBLE_A_STAGES = ("wall_run_up", "wall_last_stride", "wall_takeoff", "wall_plant")
+"""The single wall run's stages the double wall run's first wall keeps: up to the plant on it."""
+WALL_RUN_DOUBLE_A = replace(
+    WALL_RUN, stages={stage: poses for stage, poses in WALL_RUN.stages.items() if stage in WALL_RUN_DOUBLE_A_STAGES},
+    target_only=tuple(stage for stage in WALL_RUN.target_only if stage in WALL_RUN_DOUBLE_A_STAGES),
+    skill="wall_run_double", stretched=(), beyond=())
+"""The double wall run's first wall (``terrain.parkour.mod_wall_run_double``, 2026-11-29): the single
+wall run's run-up, last stride, take-off and plant, placed at it as made (its ``StepActor`` sets the
+1.2 m pit they were made on), with their focus, ladders, recorded run-up and arrivals (its own
+touchdowns and plants). The kick across to the second wall has no pose: from the plant the score
+moves on to the second wall's (``WALL_RUN_DOUBLE_B``)."""
+WALL_RUN_DOUBLE_B_NAMES = {"wall_plant": "wall_b_plant", "wall_stride": "wall_b_stride", "wall_cross": "wall_b_cross",
+                           "wall_push": "wall_b_push", "wall_land": "wall_b_land"}
+"""The single wall run's stages the double wall run's second wall takes, from the plant on, under
+names of their own: each wall's plants are kept and logged apart (``ParkourEnv._arrivals``)."""
+WALL_RUN_DOUBLE_B = StageSet(
+    {WALL_RUN_DOUBLE_B_NAMES[stage]: poses for stage, poses in WALL_RUN.stages.items() if stage in WALL_RUN_DOUBLE_B_NAMES},
+    entries={}, target_only=tuple(WALL_RUN_DOUBLE_B_NAMES.values()), run_in="wall_b_plant", over_pit=(),
+    skill="wall_run_double", module_speed=True, pit_made=WALL_RUN_POSE_PIT,
+    stretched=("wall_b_plant", "wall_b_stride", "wall_b_cross"), beyond=("wall_b_push", "wall_b_land"),
+    starts_ahead=True, lateral=True, arrivals={"wall_b_plant": "plant"},
+)
+"""The double wall run's second wall (2026-11-29): the single wall run's plant, stride, cross, push-off
+and landing, mirrored onto the far side and stretched over the pit left past its ``StepActor``'s riser
+(``WALL_RUN_DOUBLE_B_RISER``), a level lower (``WALL_RUN_DOUBLE_DROP``). A run in from the course
+is scored from the plant; its plants, reached from the first wall's kick, are kept as its own
+arrivals."""
+VERTICAL_RAMP_STAGES: dict[str, tuple[ClimbState, ...]] = {
+    stage: tuple(_stage(offset, qpos, rise=lip, qvel=(*velocity, *([0.0] * (3 + len(qpos) - 4))))
+                 for lip, offset, qpos, velocity in states)
+    for stage, states in VERTICAL_RAMP_POSES.items()
+}
+"""The vertical ramp's own poses (2026-11-30, the user's review of the first guesses): the first
+foot on the curve, the second step, the top step and the launch off it, one per 0.05 of level,
+each made for its lip (``made_for`` takes the one for the highest lip no higher) and started
+moving at its level's run up the curve (``vertical_ramp_poses``)."""
+VERTICAL_RAMP = StageSet(
+    {**{stage: CLIMB_STAGES[stage] for stage in ("squat", "kneel", "push_up", "leg_up", "jump")},
+     **{stage: CAT_LEAP_STAGES[stage] for stage in ("cat_press", "cat_transition", "cat_pull", "cat_hang", "cat_reach")},
+     **VERTICAL_RAMP_STAGES},
+    entries={}, target_only=(*VERTICAL_RAMP_STAGES, "cat_reach", "cat_pull", "cat_transition", "cat_press", "jump", "leg_up"),
+    run_in="ramp_entry", over_pit=(), catch="cat_hang", never_started=("ramp_launch", "jump", "leg_up"), skill="vertical_ramp",
+    focus=("cat_transition", "cat_pull", "cat_reach", "ramp_top_step", "ramp_step", "ramp_entry"),
+    arrivals={"ramp_entry": "plant", "ramp_step": "touchdown", "ramp_top_step": "touchdown"},
+    arrival_speed={"ramp_entry": 0.8}, arrival_only=("ramp_entry",),
+    stance={"ramp_entry": "left_foot", "ramp_step": "right_foot", "ramp_top_step": "left_foot", "ramp_launch": "left_foot"},
+)
+"""The vertical ramp (a warped wall, 2026-11-30): its own poses up the curve to the launch, then the
+cat leap's from the reach at the lip to the press-out, then Climb's to the squat on the top. Every
+pose up the curve and at the lip is started moving. The curriculum focuses on the reach and the
+curve, from the reach back, the frontier walking down the curve as each passes: the catch and the
+climb-out are the cat leap's, which its checkpoint knows (cat_leap_0.0.6: 85-90% at level 1).
+From 2026-11-30 (the user) the entry, step and top step are also started from the policy's own
+arrivals there (``arrivals``): the entry from a run's first foot on the curve, the step and top
+step from its own touchdowns where their poses plant. vertical_ramp_0.0.1 passed the top step 9/10
+at 2.4 h and nothing below it, every hand-made start below running into the steep part and stopping.
+vertical_ramp_0.0.2 (6 h) still passed nothing below the top step: its own touchdowns there landed
+the foot 0.12 m ahead of the hips (the pose: 0.38), and ~40% of those kept were slides back down
+from the face. From 2026-11-30 a touchdown arrives only moving on (``ParkourEnv._touchdown_at``),
+and the reach of the foot ahead of the hips as it lands pays (``RewardCfg.touchdown_reach``).
+vertical_ramp_0.0.3 (12 h) then climbed the curve: entry 51%, step 71%, top step 80%. Its launch
+passed 0% in every run, the robot climbing on from the top step without it: started at 0.6 m/s
+forward and 1.7-2.9 up, against ~3.3 up where the robot gets there itself. From 2026-12-01 (the
+user) it is a pose to reach only (``never_started``), as Climb's jump and leg_up are: still on
+``stage_pose``'s path between the top step and the reach, as 0.0.3 learned the curve with. From then the entry keeps only plants at
+0.8 of its pose's forward speed or more (``arrival_speed``, ~3.5 m/s at level 0): the run-up's
+speed level now starts at 3.0 m/s, from which 0.0.3's robot stalled low on the curve. From 2026-12-02
+the entry starts only from those arrivals once some are kept (``arrival_only``), each judged against
+the asked speed: vertical_ramp_0.0.5's robot passed 0/10 from the hand-made entry at the 3.2 m lip
+(started at 5.4 m/s, made for the first plan's 5.5, it ran along the curve low into the vertical part
+and slid back) and 62% from its own plants there. From 2026-12-02 (the user) the transition and the
+pull are in the focus too, the transition first on the line, so the frontier while it fails: off
+it, they shared ~2% of the starts with the climb-out's other poses, and the transition, the knee
+coming up beside the hands, fell from 70% to 26% over vertical_ramp_0.0.4, ~48% in 0.0.5 and
+18% to 2% in 0.0.6 (the pull 90% to 56%), the robot practising only its arms-only lift from the
+pad."""
+GET_UP_STAGES: dict[str, tuple[ClimbState, ...]] = {
+    stage: (_stage(offset, qpos),) for stage, (offset, qpos) in GET_UP_POSES.items()}
+"""The get-up's hand-made poses, at rest on the fall pad (``get_up_poses``, 2026-12-02)."""
+START_POSES: dict[str, ClimbState] = {name: _stage(offset, qpos) for name, (offset, qpos) in _START_POSES.items()}
+"""Poses an episode can start from on the course's start instead of standing (``start_poses``,
+reset option ``start_pose``, play.py --start-pose): a sprinter's set (2026-12-02), relative to
+the start's floor point, at rest, facing +x."""
+STRIDE_POSES: dict[str, ClimbState] = {name: _stage(offset, qpos, qvel=qvel)
+                                       for name, (offset, qpos, qvel) in _RUN_POSES.items()}
+"""A running stride's poses (``run_poses``, 2026-12-02, after the user's gait-analysis figure), the
+right foot's half in order (``STRIDE_ORDER``), the left's their mirror: an episode can start from
+one in stride on the course's start (``start_pose``; the root moving at its run's commanded speed,
+the joints at the stride's own), and the Run task's arms and legs are drawn to them along the
+gait's phase (``RewardCfg.run_arm_pose``, ``run_leg_pose``). Relative to the start's floor point,
+facing +x."""
+STRIDE_ORDER: tuple[str, ...] = tuple(_RUN_POSES)
+"""Initial contact, mid stance and toe-off of the right foot, then the float before the left's
+contact: a stance spans the first three, a float the last two and the next foot's contact."""
+FALL_STARTS = Path(__file__).with_name("fall_starts.npz")
+
+
+COURSE_FALLS = Path(__file__).with_name("course_falls.npz")
+
+
+@dataclass(frozen=True)
+class CourseFall:
+    """One of Procedural's falls handed to its get-up, where it lay (``EventCfg.course_fall_share``)."""
+
+    skill: str
+    """The module of the waypoint it was making for."""
+    level: float
+    """The level that module was built at."""
+    waypoint: int
+    """That waypoint's place among its module's."""
+    offset: np.ndarray
+    """Root position minus that waypoint's."""
+    qpos: np.ndarray
+    """The robot's root orientation (4, world: courses run along +x) and joint angles."""
+    qvel: np.ndarray
+    """The robot's root (6) and joint velocities."""
+    source: str = ""
+
+
+def course_falls(path: Path = COURSE_FALLS) -> tuple[CourseFall, ...]:
+    """CatastrophicFall's course starts (``scripts/make_fall_starts.py --course-falls``), or none
+    before they are made."""
+    if not path.exists():
+        return ()
+    data = np.load(path)
+    return tuple(CourseFall(str(skill), float(level), int(waypoint), offset, qpos, qvel, str(source))
+                 for skill, level, waypoint, offset, qpos, qvel, source in zip(
+                     data["skill"], data["level"], data["waypoint"], data["offset"], data["qpos"], data["qvel"],
+                     data["source"]))
+
+
+def fall_starts(path: Path = FALL_STARTS) -> dict[str, tuple[ClimbState, ...]]:
+    """The get-up's recorded starts (``scripts/make_fall_starts.py``) by start stage, or none
+    before they are made."""
+    if not path.exists():
+        return {}
+    data = np.load(path)
+    starts: dict[str, list[ClimbState]] = {}
+    for stage, offset, qpos, qvel in zip(data["stage"], data["offset"], data["qpos"], data["qvel"]):
+        starts.setdefault(str(stage), []).append(ClimbState(rise=None, offset=offset, qpos=qpos, qvel=qvel,
+                                                            event="fall"))
+    return {stage: tuple(states) for stage, states in starts.items()}
+
+
+GET_UP = StageSet(
+    GET_UP_STAGES,
+    entries={"getup_sit": "getup_supine", "getup_supine": "getup_side", "getup_roll": "getup_side",
+             "getup_side": "getup_prone", "getup_side_prop": "getup_hands_knees", "getup_kneel": "getup_half_kneel"},
+    target_only=(), run_in="getup_prone", over_pit=(), never_started=("getup_stand",), skill="fall_pad",
+    variants=fall_starts(), heading_free=True, jitter={stage: (0.1, np.pi) for stage in GET_UP_STAGES},
+    reach_floor=0.25,  # under the hand-made lying poses' 0.34-0.45 m from each other face up and down
+)
+"""The catastrophic fall's get-up (2026-12-02, the user's approved plan): face down, pushed up on
+straight arms, on hands and knees, one knee down, a deep squat, standing; kneeling it puts one
+foot forward. From 2026-12-02 (catastrophic_fall_0.0.1) the other starts join the face-down line
+the way the robot itself got up: sitting it lies back, on its back it rolls onto its side (the
+tucked roll on to it), on its side it rolls face down; propped on an arm it goes to hands and
+knees. The plan's routes (sitting into the squat, on its back through the tucked roll and the
+prop) went unused: the robot rolled face down from every start, and stage_pose, scored two-sided
+along the start's own path only, then paid against its route. Deterministic play stalled where
+those paths stopped paying, 5 of 9 sit failures on hands and knees (within the pose's reach but
+off sit -> squat), the supine ones rocking between lying and sitting up, short of the roll; the
+starts already on the line (push_up, hands_knees, half_kneel) passed 20/20. Each start pose also
+starts from the real falls and limp drops nearest it (``variants``), turned any way about the
+vertical (``jitter``, with joints 0.1 rad off), and scored in the robot's own heading
+(``heading_free``). Every pose is started, the frontier walking the face-down line back from the
+squat; standing is the end only."""
+ROLL_DROP_RANGE = (3.0, 11.0)
+"""Metres the recovery roll's run-up platform can stand over its landing (``terrain.parkour.
+mod_recovery_roll``): a running long jump off a tower (2026-12-10, the user: dramatic to watch;
+5-7 m asked first, then 7-11 m). Each course draws its drop at random from the bottom up to its
+level's (``roll_drop_draw``; 3 m at level 0, 11 m at level 1): from 2026-12-12 (the user: way more
+varied) 3-11 m, where until then the level alone set it, 7 m at level 0 to 11 m at level 1, so a
+policy at level 1 only ever met 11 m (recovery_roll_0.0.16). Until then 0.6-1.6 m, the parkour-landing study's roll
+drops: recovery_roll_0.0.10 learned the roll there, and started just before touchdown falling as
+from 5, 7, 9 and 11 m at 4.5-5 m/s it rolled and stood 11/12, untrained (peak contact 30-85 body
+weights, the simulation stable)."""
+ROLL_DROP_STEP = 0.5
+"""Metres between the drops the poses are laid out for (``ROLL_DROPS``); the module's drop is one of
+them (``roll_drop_draw``), so every course's poses fit it exactly and the reverse curricula split over
+17 drops, not 81."""
+ROLL_DROPS: tuple[float, ...] = tuple(round(ROLL_DROP_RANGE[0] + ROLL_DROP_STEP * i, 2) for i in range(
+    int(round((ROLL_DROP_RANGE[1] - ROLL_DROP_RANGE[0]) / ROLL_DROP_STEP)) + 1))
+"""The drops the roll's poses are laid out for (``made_for`` takes the pose for the highest drop no
+higher than the module's)."""
+ROLL_GAP_RANGE = (3.0, 5.0)
+"""Metres of pit between the take-off edge and the landing, growing with the drop over
+``ROLL_GAP_DROPS`` (2026-12-10, the user; 3-6 m asked first): the jump must carry over it. With the
+drop's flight (``roll_flight``) the feet land ~4.3 m out from 3 m, ~6.1 m from 7 m and ~7.4 m from
+11 m at ``ROLL_RUN_SPEED``: 1.3, 3.1 and 2.4 m to spare."""
+ROLL_GAP_DROPS = (7.0, 11.0)
+"""The drops the pit grows over, ``ROLL_GAP_RANGE``'s 3 m up to 7 m and 5 m from 11 m: tied to the
+drop as when the drops were 7-11 m (the user, 2026-12-12, widening the drops to 3-11 m)."""
+ROLL_RUN_SPEED = 4.5
+"""m/s the roll's run-up asks and its take-off leaves at (its module's speed, ``tasks.
+recovery_roll_cfg``): fast, for the length of the jump and the roll (the user, 2026-12-10: forward
+momentum makes the roll easier). 2.5 until then, walked off a 0.6-1.6 m drop."""
+ROLL_TAKEOFF_UP = 1.0
+"""m/s up the take-off launches at: a long jump's spring, ~0.1 s more in the air from 7 m."""
+ROLL_TAKEOFF_BEFORE = 0.15
+"""Metres before the edge the take-off's drive foot pushes from (the cat leap's 0.05-0.25 m, their
+middle): its root ``TAKEOFF_FOOT_LAG`` ahead of it."""
+ROLL_DROP_AIR = 0.25
+"""Metres the drop pose's soles hang over the landing (``make_climb_keyframes.ROLL_POSES``)."""
+ROLL_ALONG: dict[str, float] = {"roll_land": 0.0, "roll_reach": 0.05, "roll_shoulder": 0.05, "roll_over": 0.30,
+                                "roll_back": 0.45, "roll_sit": 1.20, "roll_push": 1.25, "roll_squat": 1.42, "roll_stand": 1.45}
+"""Metres past the landing feet each pose on the floor is laid out (each made about its own feet,
+hands or seat), so that each follows from the last by what stays put (the user, 2026-12-04): the
+feet stay where they landed through the reach and the shoulder entry, and the hands planted at the
+reach (0.45 m ahead of the feet) stay through the entry; the shoulder blade takes the floor 0.15 m
+past the shoulder's contact with the hips over it, then the upper back 0.15 m further, the hips coming over to ~1.1 m past the feet; the seat comes down just ahead
+of where those hips were (1.2 m), the push lifts the seat a little ahead of it (made about the
+seat), the squat comes up over the push's feet, tucked in 0.17 m ahead of its seat (made about the
+feet; 0.52 m, the legs out, 2026-12-11), and standing is over those feet (from 2026-12-11; the exit
+over the far foot until then): ~9.2 m past the edge from 11 m (``ROLL_LANDING``)."""
+ROLL_TURNING: dict[str, tuple[float, float]] = {"roll_land": (3.0, 0.0), "roll_reach": (2.5, 0.0), "roll_shoulder": (2.0, 3.0),
+                                                 "roll_over": (2.0, 4.0), "roll_back": (2.0, 4.0), "roll_sit": (1.5, 2.5),
+                                                 "roll_push": (1.0, 0.0), "roll_squat": (0.8, 0.0)}
+"""The poses started in motion: (m/s forward, rad/s turning forward about the world's y). The
+landing and the reach keep much of the jump's forward speed, slowing (a roll landing's point, per
+the kinematics study: the most forward speed kept of any landing; recovery_roll_0.0.2's first 1.5 h
+never once dived from a reach started at rest, 2026-12-05); the mid-roll poses turn at a roll's
+~1 turn in 1.5 s over the top, slowing as it comes down onto the seat; the push and the squat
+carry what is left of it forward over the feet. 1.5/1.2/1.2/1.0 m/s until
+2026-12-10, off a 2.5 m/s walk-off; from a 4.5 m/s run more is kept (the user: momentum makes the
+roll easier)."""
+GRAVITY = 9.81
+
+
+def roll_drop_at(d: float) -> float:
+    """The highest drop at level ``d``: ``ROLL_DROP_RANGE`` interpolated, down to a ``ROLL_DROPS`` step."""
+    drop = ROLL_DROP_RANGE[0] + (ROLL_DROP_RANGE[1] - ROLL_DROP_RANGE[0]) * float(np.clip(d, 0.0, 1.0))
+    return max(r for r in ROLL_DROPS if r <= drop + 1e-6)
+
+
+def roll_drop_draw(rng, d: float) -> float:
+    """A course's drop at level ``d``: any of ``ROLL_DROPS`` up to the level's highest (``roll_drop_at``),
+    each as likely (the user, 2026-12-12: way more varied)."""
+    top = roll_drop_at(d)
+    return float(rng.choice([r for r in ROLL_DROPS if r <= top + 1e-6]))
+
+
+def roll_gap(drop: float) -> float:
+    """Metres of pit before the landing with a ``drop`` m drop: ``ROLL_GAP_RANGE`` over ``ROLL_GAP_DROPS``."""
+    share = (drop - ROLL_GAP_DROPS[0]) / (ROLL_GAP_DROPS[1] - ROLL_GAP_DROPS[0])
+    return ROLL_GAP_RANGE[0] + (ROLL_GAP_RANGE[1] - ROLL_GAP_RANGE[0]) * float(np.clip(share, 0.0, 1.0))
+
+
+def roll_flight(drop: float, root_z: float) -> tuple[float, float, float, float]:
+    """(seconds, root x past the edge, m/s forward, m/s up) of the take-off's flight when its root
+    has come down to ``root_z`` over the landing, from the take-off (``roll_takeoff``: its root
+    ``TAKEOFF_FOOT_LAG`` past a drive foot ``ROLL_TAKEOFF_BEFORE`` before the edge, its take-off
+    height over the run-up's floor) launched at ``ROLL_RUN_SPEED`` and ``ROLL_TAKEOFF_UP``."""
+    z0 = drop + CAT_LEAP_TAKEOFF.offset[2]
+    fall = z0 - root_z
+    t = (ROLL_TAKEOFF_UP + float(np.sqrt(ROLL_TAKEOFF_UP ** 2 + 2.0 * GRAVITY * fall))) / GRAVITY
+    return t, TAKEOFF_FOOT_LAG - ROLL_TAKEOFF_BEFORE + ROLL_RUN_SPEED * t, ROLL_RUN_SPEED, ROLL_TAKEOFF_UP - GRAVITY * t
+
+
+def roll_landing_x(drop: float) -> float:
+    """Metres past the edge the feet land after the take-off over a ``drop`` m drop (``roll_flight``
+    down to the drop pose's root height less its soles' ``ROLL_DROP_AIR``)."""
+    return roll_flight(drop, RECOVERY_ROLL_POSES["roll_drop"][0][2] - ROLL_DROP_AIR)[1]
+
+
+def _quat_to_mat(quat: np.ndarray) -> np.ndarray:
+    """The rotation matrix of a (w, x, y, z) quaternion: body axes as columns, in the world."""
+    w, x, y, z = quat / np.linalg.norm(quat)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def _roll_state(stage: str, drop: float) -> ClimbState:
+    """``stage``'s pose laid out for a ``drop`` m drop, relative to (the edge's x, the centre line,
+    the landing's floor): the take-off (the cat leap's one-footed take-off pose, ``CAT_LEAP_TAKEOFF``)
+    at the edge, up on the run-up's floor, launching; the drop pose on the flight's arc where its
+    soles are ``ROLL_DROP_AIR`` over the landing, falling as the arc has it then (``roll_flight``);
+    the rest at their place along the roll from where the feet land (``ROLL_ALONG``), the mid-roll
+    poses turning forward (``ROLL_TURNING``; a free root's angular velocity is in its own frame).
+    ``rise`` is the drop, so ``made_for`` picks the layout for the module's."""
+    if stage == "roll_takeoff":
+        qvel = CAT_LEAP_TAKEOFF.qvel.copy()
+        qvel[0], qvel[2] = ROLL_RUN_SPEED, ROLL_TAKEOFF_UP
+        offset = np.array([TAKEOFF_FOOT_LAG - ROLL_TAKEOFF_BEFORE, CAT_LEAP_TAKEOFF.offset[1],
+                           drop + CAT_LEAP_TAKEOFF.offset[2]])
+        return ClimbState(rise=drop, offset=offset, qpos=CAT_LEAP_TAKEOFF.qpos.copy(), qvel=qvel, event="stage")
+    offset, qpos = RECOVERY_ROLL_POSES[stage]
+    offset, qpos = np.array(offset, dtype=float), np.array(qpos, dtype=float)
+    qvel = np.zeros(6 + len(qpos) - 4)
+    if stage == "roll_drop":
+        _, x, qvel[0], qvel[2] = roll_flight(drop, offset[2])
+        offset = offset + (x, 0.0, 0.0)
+    else:
+        offset = offset + (roll_landing_x(drop) + ROLL_ALONG[stage], 0.0, 0.0)
+        if stage in ROLL_TURNING:
+            speed, rate = ROLL_TURNING[stage]
+            qvel[0] = speed
+            if rate:
+                qvel[3:6] = _quat_to_mat(qpos[:4]).T @ (0.0, rate, 0.0)  # a forward turn about the world's y
+    return ClimbState(rise=drop, offset=offset, qpos=qpos, qvel=qvel, event="stage")
+
+
+ROLL_STAGES = ("roll_stand", "roll_squat", "roll_push", "roll_sit", "roll_back", "roll_over", "roll_shoulder",
+               "roll_reach", "roll_land", "roll_drop", "roll_takeoff")
+"""The recovery roll's stages, the last first. The crouch at the edge (``roll_edge``, kept in
+``recovery_roll_poses``) went 2026-12-10 for the running take-off: the drop is a long jump now. The
+exit over the far hip onto one knee (``roll_exit``, kept there too) went 2026-12-11 for the push and
+the squat (the user: up from the seat by pressing both hands into the floor behind, onto both feet):
+recovery_roll_0.0.11 turned face down from the seat and pushed up."""
+RECOVERY_ROLL_STAGES: dict[str, tuple[ClimbState, ...]] = {
+    stage: tuple(_roll_state(stage, drop) for drop in ROLL_DROPS) for stage in ROLL_STAGES}
+"""The recovery roll's poses (``recovery_roll_poses``, the last stage first), one layout per drop in
+``ROLL_DROPS``."""
+RECOVERY_ROLL = StageSet(
+    RECOVERY_ROLL_STAGES, entries={"roll_over": "roll_back"},
+    target_only=("roll_drop", "roll_shoulder", "roll_over", "roll_back", "roll_sit"),
+    run_in="roll_takeoff", over_pit=(), never_started=("roll_stand",), skill="recovery_roll", reach_floor=0.2,
+    planted=("roll_takeoff",),
+    clip=("roll_takeoff", "roll_drop", "roll_land", "roll_reach", "roll_shoulder", "roll_back", "roll_sit", "roll_push",
+          "roll_squat", "roll_stand"),
+)
+"""The recovery roll (2026-12-04, the user's four-frame figure of a shoulder roll and the parkour
+roll as coached and measured): the one-footed take-off at the edge of a tower 3-11 m over a landing
+3-5 m out (``ROLL_DROP_RANGE``, ``ROLL_GAP_RANGE``; 7-11 m until 2026-12-12; from 2026-12-10, the user: run fast, jump far,
+land on the feet and go straight into the roll; until then crouched at the edge of a 0.6-1.6 m
+drop), in the air about to land, the landing with the knees and hips folding and
+the hands coming down, the crouch with the lead hand planted ahead and across and the chin tucked
+(frame 1), the back of the lead shoulder down with the hips driven up over it from legs still long
+(frame 2), the hips over the top with the shoulder blade down and the legs bent and tilted back over
+the head (``roll_over``, the user, 2026-12-04), that roll a half turn on with the back down along
+the course on the same side and the legs following over the top from behind, bending (frame 3), down onto the seat, the trunk
+upright, both arms straight to the floor behind the hips and the legs out, the knees up over both
+feet flat 0.55 m ahead (``roll_sit``, the get-up's sit, as the policy sits; the user, 2026-12-12;
+tucked forward with one leg folded aside from 2026-12-04, beyond the robot's hips and abdomen), the tuck, the feet pulled in to the butt with
+the knees fully bent and the hands pressing into the floor behind as the seat lifts (``roll_push``;
+the user, 2026-12-12, the feet 0.53 m out until then), the hips over both feet in a deep squat, the arms swinging forward
+(``roll_squat``; the two in place of frame 4's exit over the far leg onto one knee from 2026-12-11,
+the user), standing. Roll landings keep the most forward speed and spread the vertical
+deceleration longest (Kinematic Analyses of Parkour Landings from as High as 2.7 Meters), and
+coaches put the hands first, the chin tucked and the head and knees off the ground.
+
+The poses in motion are targets only (``target_only``, the user: a pose nothing can start from):
+the drop is started falling as the drop has it fall by then, moving on at the run-off's speed, and
+the over, back and sit poses turning forward at a roll's rate, all plainly in motion. The shoulder
+pose had no start at all until recovery_roll_0.0.4 (its weight is on the shoulder and the hands with
+the hips going over: started still it would collapse); from 0.0.5 (the user, 2026-12-06) it too is
+started moving on and turning (``ROLL_TURNING``): through 0.0.4 the shoulder-to-over transition was
+the one piece of the line no start ever showed, and three runs never found it from the reach (0.0.4
+belly-flopped from a reach in motion and stood back up). Standing is the end only
+(``never_started``). From 2026-12-08 (the user) the over pose is a side entry onto the back
+(``entries``), started but off the line a run from the course or the shoulder is scored on: it asks
+the hips stacked over the shoulders, which this body never does from a real shoulder entry (0.0.4's
+tumble came no nearer than 0.54 m, going over sideways onto the hip), and under
+``stage_pose_max_leap`` it blocked every pose after it; the back, 0.25 m from that tumble, is the
+next target now. A run from the course is scored from the edge (``run_in``); each pose's reach
+is at least 0.2 m (``reach_floor``, the user, 2026-12-06; 0.1 until 0.0.4: the reach and the shoulder
+entry lie 0.18 m apart, so they can now count together, and a dive is paid for passing the shoulder).
+
+The clip is kinematic throughout from 2026-12-12 (no ``clip_recorded_at``): the seat's recorded
+get-up (``step_motions.STEP_MOTIONS["roll_sit"]``, spliced in from the seat 2026-12-10 to 12-12)
+started from the old tucked-forward seat, and with the seat the policy's own, legs out (the user),
+it no longer joins it; from the seat the clip draws the feet in to the tuck, over them and up.
+recovery_roll_0.0.14 got up from the tuck 8/8 but never tucked from its own seat."""
 STAGE_SETS: dict[str, StageSet] = {"climb": CLIMB, "cat_leap": CAT_LEAP, "step_climb": STEP_CLIMB,
-                                  "step_hurdle": STEP_HURDLE, "wall_run": WALL_RUN}
+                                  "step_hurdle": STEP_HURDLE, "wall_run": WALL_RUN,
+                                  "wall_run_double_a": WALL_RUN_DOUBLE_A, "wall_run_double_b": WALL_RUN_DOUBLE_B,
+                                  "vertical_ramp": VERTICAL_RAMP, "get_up": GET_UP, "recovery_roll": RECOVERY_ROLL}
 CAT_LEAP_ORDER = CAT_LEAP.order

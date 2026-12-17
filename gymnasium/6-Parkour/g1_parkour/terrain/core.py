@@ -275,6 +275,15 @@ class TerrainSpec:
     """Waypoints reached only with a foot on a wall's face over the platforms (the wall run's on
     the wall, 2026-11-19): a foot touching a face at least ``ParkourEnv.WALL_FOOT_OVER`` over the
     take-off platform, the root ``ParkourEnv.WALL_ROOT_OVER`` over it. Empty for none."""
+    waypoint_wall_face: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    """Per waypoint on a wall, the y of the face a foot must touch for it (the double wall run's two
+    walls, 2026-11-29); NaN, or empty, for any face."""
+    waypoint_wall_drop: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    """Per waypoint on a wall, metres under the take-off platform its foot and root heights are
+    measured from (the double wall run's second, lower wall); 0, or empty, from the platform."""
+    waypoint_wall_end: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    """Per waypoint on a wall, the x before which its foot's contact must be (the double wall run's
+    pit's end, so a kick at a wall from the landing does not count); inf, or empty, for anywhere."""
     practice_starts: list[tuple[int, tuple[float, float, float]]] = field(default_factory=list)
     """Where training may start an episode instead of the start pad (``EventCfg.module_start_share``):
     (index of the first target waypoint, terrain-surface spawn point), such as a ledge's foot. The

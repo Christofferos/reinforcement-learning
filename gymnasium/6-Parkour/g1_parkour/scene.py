@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .camera import EYE_MOUNT, STABLE_EGOCENTRIC
 from .robots import ASSETS_DIR, RobotSpec
-from .terrain.core import TERRAIN_GEOM_ATTRS, TerrainSpec
+from .terrain.core import TERRAIN_GEOM_ATTRS, Box, TerrainBody, TerrainSpec
 from .terrain.parkour import ICE_SLIDE_REFLECTANCE
 
 SCAN_MARKER_RGBA = (1.0, 0.2, 0.2, 0.6)
@@ -18,6 +18,14 @@ SCAN_CLIPPED_RGBA = (1.0, 0.2, 1.0, 0.9)
 WATER_GEOM_GROUP = 2
 """Geom group of the drawn water: visible by default, and not group 1, which the scans hit."""
 WATER_INSET = 0.01
+
+START_BLOCKS = ("start_block_front", "start_block_rear")
+"""A sprinter's starting blocks (``EventCfg.start_block_share``): one face per foot, parked out of
+the way in every scene and placed behind the feet of a set start (``ParkourEnv._place_start_blocks``)."""
+START_BLOCK_HALF_SIZE = (0.03, 0.05, 0.1)
+"""Half-extents (m): 6 cm thick, 10 cm wide (each foot's own lane: 14 cm caught the rear foot of a
+short set, its feet 0.22 m apart), a 20 cm face along its slope."""
+START_BLOCK_PARKED = (-50.0, 0.0, -50.0)
 """Gap in metres between the drawn water body and the tank's walls and floor."""
 
 SHARED_ASSETS = """
@@ -84,6 +92,13 @@ VISUAL_ASSETS = f"""
 """
 
 
+LIGHT_HEIGHT = 9.6
+"""Metres the scene's two lights hang over the course (8 until 2026-12-14, raised 20% at the user's
+request: the robot sometimes came up into them). MuJoCo's spot lights have no distance falloff
+(attenuation 1 0 0), so higher is no dimmer below; off the axis it is brighter, and the lit circle
+on the ground widens to the height (45 deg cutoff). Only the picture changes: nothing observes light."""
+
+
 def _track_and_field_xml(ground_z: float, course_length: float) -> list[str]:
     """walk.xml-style floor: a 5-lane running track along +x set into a grass field.
 
@@ -147,8 +162,8 @@ def build_scene_xml(
         hfield_geoms.append(hfield.geom_xml())
 
     world: list[str] = [
-        '    <light pos="0 0 8" dir="0 0 -1" diffuse="1 1 1" specular="0.1 0.1 0.1" castshadow="true"/>',
-        '    <light pos="20 0 8" dir="0 0 -1" diffuse="0.6 0.6 0.6" castshadow="false"/>',
+        f'    <light pos="0 0 {LIGHT_HEIGHT}" dir="0 0 -1" diffuse="1 1 1" specular="0.1 0.1 0.1" castshadow="true"/>',
+        f'    <light pos="20 0 {LIGHT_HEIGHT}" dir="0 0 -1" diffuse="0.6 0.6 0.6" castshadow="false"/>',
     ]
     if terrain.add_ground_plane:
         world.extend(_track_and_field_xml(terrain.ground_plane_z, terrain.course_length))
@@ -190,15 +205,24 @@ def build_scene_xml(
     )
     # After the robot, so its free joint keeps qpos[0:7] and its hinges come next.
     world.extend(body.to_xml(visuals) for body in terrain.bodies)
+    # Each on its own mocap body, which the environment moves: MuJoCo builds the world body's
+    # collision tree once, at compile, so a world geom moved by geom_pos kept being culled from
+    # where it was parked and the feet sank through it.
+    block_mounts = [TerrainBody(f"{name}_mount", START_BLOCK_PARKED, [Box(name, (0.0, 0.0, 0.0), START_BLOCK_HALF_SIZE,
+                                                                         rgba=(0.75, 0.15, 0.1, 1.0))], mocap=True)
+                    for name in START_BLOCKS]
+    world.extend(mount.to_xml(visuals) for mount in block_mounts)
 
     includes = "\n".join(f'  <include file="{path}"/>' for path in robot.includes)
     # A jointed terrain part only meets the robot: rubbing on the static terrain it sits in
-    # (a trampoline bed against its deck, an elevator between its platforms) would jam it.
+    # (a trampoline bed against its deck, an elevator between its platforms) would jam it. So does
+    # a starting block: the ground plane, a half-space, would hold a parked one 50 m deep.
     exclusions = "\n".join(
         ["  <contact>"]
-        + [f'    <exclude body1="world" body2="{body.name}"/>' for body in terrain.bodies if body.joint]
+        + [f'    <exclude body1="world" body2="{body.name}"/>'
+           for body in [body for body in terrain.bodies if body.joint] + block_mounts]
         + ["  </contact>"]
-    ) if any(body.joint for body in terrain.bodies) else ""
+    )
     xml = f"""<mujoco model="parkour-{terrain.name}-{robot.name}">
   <compiler angle="degree" inertiafromgeom="true"/>
   <option integrator="RK4" iterations="50" solver="PGS" timestep="{timestep}"/>

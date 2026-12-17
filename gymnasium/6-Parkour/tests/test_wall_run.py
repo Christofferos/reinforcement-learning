@@ -425,30 +425,143 @@ def test_the_take_off_starts_given_its_full_push(side, wall_side):
 
 def test_the_wall_run_focuses_on_the_take_off_and_the_run_into_it():
     """The wall run's starts focus (``WALL_RUN.focus``, 2026-11-21) on the stages not yet learnt:
-    the take-off, the last stride and the run-up get ``focus_share`` of them, the frontier walking
+    the plant (since 2026-11-26, for the policy's own plants), the take-off, the last stride and
+    the run-up get ``focus_share`` of them (0.9 since 2026-11-26), the frontier walking the plant,
     the take-off and the last stride (the run-up is an entry, never the frontier); the wall stages,
     passing, keep the rest."""
     from g1_parkour.climb_starts import ClimbStages
-    draws = ClimbStages(WALL_RUN.start_stages({}), entries=WALL_RUN.entries, focus=WALL_RUN.focus)
+    assert WALL_RUN.focus_share == 0.9
+    draws = ClimbStages(WALL_RUN.start_stages({}), entries=WALL_RUN.entries, focus=WALL_RUN.focus,
+                        focus_share=WALL_RUN.focus_share)
     rng = np.random.default_rng(0)
     counts = {}
     for _ in range(4000):
         stage = draws.sample(rng)
         counts[stage] = counts.get(stage, 0) + 1
     focused = sum(counts.get(stage, 0) for stage in WALL_RUN.focus) / 4000
-    assert focused == pytest.approx(draws.focus_share, abs=0.03)
-    assert draws.frontier == "wall_takeoff"
-    assert counts["wall_last_stride"] / 4000 == pytest.approx(draws.focus_share / 4, abs=0.03)
-    for _ in range(20):
-        draws.record("wall_takeoff", True)
+    assert focused == pytest.approx(0.9, abs=0.03)
+    assert draws.frontier == "wall_plant"
+    assert counts["wall_last_stride"] / 4000 == pytest.approx(0.9 / 6, abs=0.03)
+    for stage in ("wall_plant", "wall_takeoff"):
+        for _ in range(20):
+            draws.record(stage, True)
     assert draws.frontier == "wall_last_stride"
+
+
+def _kept(env: ParkourEnv) -> int:
+    return sum(len(starts) for starts in env._arrival_starts.values())
+
+
+def _arrival_env(stage: str) -> ParkourEnv:
+    """A WallRun env started from ``stage``'s pose itself (no recorded move), training (so arrivals
+    are kept), its kept arrivals drawn for every start of a stage that has them."""
+    env = _wall_run_env(0.0)
+    env._motion_states = lambda *args: []
+    env.cfg.terrain.curriculum = True
+    env._stage_sets["wall_run"] = replace(WALL_RUN, arrival_share=1.0)
+    env.reset(seed=0, options={"climb_stage": stage})
+    return env
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_the_run_ups_own_touchdown_is_kept_as_a_last_stride_start(side, wall_side):
+    """A touchdown of the last stride's planted foot (the outside one, mirrored on a right wall)
+    within ``ARRIVAL_WINDOW`` of where its pose has it, the other foot in the air, on an episode
+    started before the last stride, is kept (``StageSet.arrivals``, 2026-11-26) as made, on the
+    left; not the other foot's, nor one started at the last stride itself. Drawn as a last-stride
+    start, the robot starts there at its own speed, mirrored to the wall's side, and is taught the
+    recorded push from its first action. Marked passed once the module passes."""
+    from g1_parkour.step_motions import STEP_MOTION_ACTIONS
+    wall_side(side)
+    env = _arrival_env("wall_last_stride")
+    try:
+        assert WALL_RUN.arrivals == {"wall_last_stride": "touchdown", "wall_plant": "plant"}
+        outside = 1 if side == 1 else 0  # right_foot, left_foot
+        live = env._mirror_pose if side == -1 else (lambda state: state)
+        actor = env._staged_for(env._start_target_index)
+        offset = env.root_pos - (actor.riser_x, actor.y, actor.top_z)
+        contacts = np.zeros(2, dtype=bool)
+        contacts[outside] = True
+        env._feet_in_contact = contacts
+        env._touchdowns = np.array([outside])
+        env._save_arrival("touchdown")  # started at the last stride: not an arrival
+        assert not _kept(env)
+        env._start_stage = "wall_run_up"
+        env._touchdowns = np.array([1 - outside])  # the other foot
+        env._save_arrival("touchdown")
+        assert not _kept(env)
+        env._touchdowns = np.array([outside])
+        env._save_arrival("touchdown")
+        kept = env._arrivals("wall_last_stride").states
+        assert len(kept) == 1 and kept[0].failed and kept[0].event == "touchdown"
+        assert np.allclose(live(kept[0]).offset, offset)  # stored as made: on the left
+        assert np.allclose(live(kept[0]).qvel, np.concatenate([env.data.qvel[0:6], env.data.qvel[env._robot_dof_adr]]))
+        env._save_arrival("touchdown")  # once an episode
+        assert len(kept) == 1
+        env._record_module(env._waypoint_module(env._target_index), True)
+        assert not kept[0].failed
+
+        kept[0].failed = True
+        _, info = env.reset(seed=1, options={"climb_stage": "wall_last_stride"})
+        assert env._start_arrival == "wall_last_stride" and env._start_motion is None
+        actor = env._staged_for(env._start_target_index)
+        assert env.root_pos[0] - actor.riser_x == pytest.approx(offset[0], abs=0.02)
+        assert side * (env.root_pos[1] - actor.y) == pytest.approx(side * offset[1], abs=0.05)
+        assert env.data.qvel[0] == pytest.approx(live(kept[0]).qvel[0], abs=env.cfg.events.stage_velocity_noise + 1e-6)
+        taught = np.array(STEP_MOTION_ACTIONS["wall_last_stride"][0])
+        assert np.allclose(info["motion_action"], taught if side == 1 else env._taught_mirror(taught))
+    finally:
+        env.close()
+
+
+def test_the_policys_own_plant_is_kept_as_a_plant_start(wall_side):
+    """The wall waypoint counting on an episode started before the plant keeps the robot's state
+    as an arrival at the plant (2026-11-26); started at the plant, it does not."""
+    wall_side(1)
+    env = _arrival_env("wall_plant")
+    try:
+        actor = env._staged_for(env._start_target_index)
+        index = env._target_index
+        assert env._on_wall_target() and env._advance_waypoint()
+        assert not _kept(env)
+        env._target_index, env._start_stage, env._climb_saved = index, "wall_takeoff", {}
+        assert env._advance_waypoint()
+        kept = env._arrivals("wall_plant").states
+        assert len(kept) == 1 and kept[0].event == "plant" and kept[0].failed
+        env.reset(seed=2, options={"climb_stage": "wall_plant"})
+        assert env._start_arrival == "wall_plant" and env._foot_on_wall()
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("speed, share", [(2.4, 0.0), (2.8, 0.0), (3.3, 0.5), (3.8, 1.0), (4.2, 1.0)])
+def test_a_plant_pays_by_its_forward_speed_once(speed, share, wall_side):
+    """The wall waypoint counting pays ``wall_plant_speed`` (40 in WallRun) by the root's forward
+    speed then: nothing at 2.8 m/s or slower, all of it at 3.8 or faster, linear between, once
+    (2026-11-28)."""
+    wall_side(1)
+    env = _wall_run_env(0.0)
+    try:
+        assert env.cfg.reward.wall_plant_speed == 40.0
+        env.reset(seed=2, options={"climb_stage": "wall_plant"})
+        assert env._on_wall_target() and env._foot_on_wall()
+        env.data.qvel[0] = speed
+        assert env._advance_waypoint()
+        assert env._plant_speed == pytest.approx(share)
+        _, terms, _, _ = env._evaluate(np.zeros(env.action_space.shape), 0.0, True)
+        assert terms.get("wall_plant_speed", 0.0) == pytest.approx(40.0 * share)
+        _, terms, _, _ = env._evaluate(np.zeros(env.action_space.shape), 0.0, False)
+        assert "wall_plant_speed" not in terms
+    finally:
+        env.close()
 
 
 def test_the_last_stride_starts_along_its_recorded_push_onto_the_wall(wall_side):
     """The last stride starts along its push recorded onto the wall (``STEP_MOTIONS``,
     scripts/make_step_motions.py, 2026-11-23), every start one of its states, the latest first: no
     pose ladder. The move stands on the take-off platform, pushes up past 1 m/s and ends in the air
-    by the wall, rising toward the plant's height (``ParkourEnv.WALL_ROOT_OVER``). Every state is
+    by the wall, rising toward the plant's height (``ParkourEnv.WALL_ROOT_OVER``): over the pit until
+    2026-11-25, 0.3 m before it since it starts from the run-up's own touchdown. Every state is
     started from, the stomp's too, its foot pressed up to 1.8 cm into the floor, within
     ``MOTION_START_DEPTH`` (2026-11-24): wall_run_0.0.14, without them, passed 0/16 from before the
     stomp. wall_run_0.0.13 passed 0/16 from the ladder's 0.2 rung and the pose itself."""
@@ -459,7 +572,7 @@ def test_the_last_stride_starts_along_its_recorded_push_onto_the_wall(wall_side)
     try:
         assert "wall_last_stride" not in WALL_RUN.laddered
         assert max(state.qvel[2] for state in recorded) > 1.0  # a push up off the floor
-        assert recorded[0].offset[0] < -0.5 and recorded[-1].offset[0] > 0.0  # from the platform over the pit
+        assert recorded[0].offset[0] < -0.5 and recorded[-1].offset[0] > recorded[0].offset[0] + 0.4  # on toward the pit
         assert recorded[-1].offset[2] >= env.WALL_ROOT_OVER - 0.01 and recorded[-1].qvel[2] > 0.0
         env.reset(seed=0, options={"climb_stage": "wall_last_stride"})
         key, _ = env._start_motion
@@ -494,7 +607,7 @@ def test_the_last_stride_pays_for_following_its_recorded_push_until_its_last_sta
         steps = [state.step for state in recorded]
         assert None not in steps and steps == sorted(steps)
         for mirrored in (False, True):
-            reference_steps, joints = env._reference_after(list(recorded), 5, mirrored)
+            reference_steps, joints, _ = env._reference_after(list(recorded), 5, mirrored)
             assert reference_steps.tolist() == [step - steps[5] for step in steps[5:]]
             start = env._mirror_pose(recorded[5]) if mirrored else recorded[5]
             assert np.allclose(joints[0], start.qpos[4:])
@@ -508,10 +621,11 @@ def test_the_last_stride_pays_for_following_its_recorded_push_until_its_last_sta
 
 
 @pytest.mark.parametrize("side", [1, -1])
-def test_the_last_stride_is_taught_its_recorded_actions_to_the_lift_off(side, wall_side, monkeypatch):
+def test_the_last_stride_is_taught_its_recorded_actions_to_its_last_state(side, wall_side, monkeypatch):
     """After a start along the last stride's recorded push, each step's info carries the push's own
     action for the coming step (``motion_action``, mirrored with the start on the right wall), to
-    its lift-off (``make_step_motions.TAUGHT_UNTIL``), then none (2026-11-25, wall_run_0.0.17)."""
+    ``make_step_motions.TAUGHT_UNTIL`` (its lift-off for wall_run_0.0.17; its last recorded state,
+    flight and all, since it was recorded out of the run-up's own touchdown), then none."""
     from g1_parkour.climb_starts import ClimbStages
     from g1_parkour.step_motions import STEP_MOTION_ACTIONS, STEP_MOTIONS
     wall_side(side)
@@ -520,7 +634,7 @@ def test_the_last_stride_is_taught_its_recorded_actions_to_the_lift_off(side, wa
     env = _wall_run_env(0.5)
     taught = np.array(STEP_MOTION_ACTIONS["wall_last_stride"])
     try:
-        assert len(taught) == 16  # steps 0-15
+        assert len(taught) == 17  # steps 0-16
         _, info = env.reset(seed=0, options={"climb_stage": "wall_last_stride"})
         step = STEP_MOTIONS["wall_last_stride"][env._start_motion[1]].step
         assert step == 9

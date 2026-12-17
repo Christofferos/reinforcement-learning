@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import gymnasium as gym
@@ -898,6 +899,108 @@ def test_parkour_difficulty_changes_geometry():
     assert hard.course_length != easy.course_length
 
 
+def test_procedural_leaves_the_ball_balance_and_the_air_vent_out_for_now():
+    """The user, 2026-12-16: neither on Procedural's courses nor in playback, both still built."""
+    from g1_parkour.terrain.parkour import MODULES
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from play import LEFT_OUT
+    assert tasks.PAUSED_SKILLS == ("ball_balance", "air_vent")
+    params = tasks.procedural_cfg().terrain.params
+    for skill in tasks.PAUSED_SKILLS:
+        assert skill in MODULES and skill in LEFT_OUT
+        assert skill not in params["skills"] and skill not in params["skill_weights"]
+    assert {"beam", "tunnel", "wall_run_double", "vertical_ramp", "recovery_roll"} <= set(params["skills"])
+
+
+def test_procedural_learns_the_ledge_again_at_every_height_slower_and_more_often():
+    """The user, 2026-12-17: the ledge weighs as the cat leap (``LEDGE_WEIGHT`` 3), its level held at 1.0
+    (``skill_level_floor``, applied at the start, on a resumed checkpoint's lower level and on
+    demotion) with half its ledges drawn lower by failure, at 1.8-2.5 m/s; the double wall run at noise
+    0.2; and 2 s tipped over allowed while climbing a ledge, cat leap or vertical ramp."""
+    from g1_parkour import mdp
+    from g1_parkour.env import ParkourEnv
+
+    cfg = tasks.procedural_cfg()
+    assert cfg.terrain.params["skill_weights"]["ledge"] == tasks.LEDGE_WEIGHT == 3.0
+    assert cfg.terrain.skill_level_floor == {"ledge": 1.0} and cfg.terrain.skill_review_shares["ledge"] == 0.5
+    assert "ledge" in cfg.terrain.skill_review_by_failure
+    assert cfg.course_skill_speed_ranges["ledge"] == tasks.LEDGE_RELEARN_SPEED_RANGE
+    assert cfg.terrain.skill_action_noise["wall_run_double"] == 0.2
+    assert cfg.termination.climb_tilt_grace == dict.fromkeys(("ledge", "cat_leap", "vertical_ramp"), 2.0)
+    assert tasks.parkour_cfg().termination.climb_tilt_grace == {}  # the specialists keep 0.3 s
+    env = ParkourEnv(cfg)
+    try:
+        assert env._skill_difficulty["ledge"] == 1.0 and env._skill_difficulty["gap"] < 1.0
+        env.set_difficulty({"ledge": 0.06, "gap": 0.3})  # procedural_0.0.38's
+        assert env._skill_difficulty["ledge"] == 1.0 and env._skill_difficulty["gap"] == 0.3
+        env.reset(seed=0)
+        env._climbing = False
+        assert env._climb_tilt_grace_steps() is None
+        env._climbing = True
+        env._module_skill = lambda: "vertical_ramp"
+        assert env._climb_tilt_grace_steps() == round(2.0 / env.dt) == 133  # 0.015 s steps
+        env._module_skill = lambda: "gap"
+        assert env._climb_tilt_grace_steps() is None
+    finally:
+        env.close()
+    args = dict(height_above_terrain=1.0, healthy_height_range=(0.5, 2.0), upright=-0.9, position=(0.0, 0.0, 0.0),
+                min_course_z=0.0, stall_counter=0, bad_orientation_steps=50, orientation_limit=-0.35)
+    grace = replace(cfg.termination, recovery_grace_steps=20)
+    assert mdp.check(grace, **args) == (True, "bad_orientation")
+    assert mdp.check(grace, **args, orientation_grace_steps=100) == (False, "")
+    assert mdp.check(grace, **{**args, "bad_orientation_steps": 101}, orientation_grace_steps=100) == (True, "bad_orientation")
+
+
+def test_drive_points_report_a_modules_move_as_it_passes_them():
+    """``info["drive_points"]`` (env.DRIVE_POINTS, the user, 2026-12-17): the double wall run's walls
+    by its on-wall waypoints passed; a ledge's catch and a knee over its top; a roll's take-off,
+    touchdown and roll; nothing off a module."""
+    from g1_parkour.env import DRIVE_POINTS, ParkourEnv
+    from g1_parkour.terrain.actors import LedgeActor, RollActor
+
+    def course(skill):
+        cfg = tasks.procedural_cfg()
+        cfg.terrain.params = {**cfg.terrain.params, "skills": (skill,), "skill_weights": {skill: 1.0}, "num_modules": 1,
+                              "num_modules_growth": 0}
+        cfg.terrain.params.pop("trailing_skills", None)
+        cfg.events = replace(cfg.events, climb_stage_share=0.0, module_start_share=0.0, climb_start_share=0.0,
+                             course_fall_share=0.0, start_pose_share=0.0)
+        env = ParkourEnv(cfg)
+        info = env.reset(seed=0)[1]
+        first = int(np.flatnonzero(env.terrain.waypoint_modules == env.terrain.modules.index(skill))[0])
+        return env, info, first
+
+    env, info, first = course("wall_run_double")
+    try:
+        assert info["drive_points"] == () and "modules_recorded" in info
+        for passed, points in ((1, ()), (2, ("wall_a",)), (3, ("wall_a", "wall_b"))):
+            env._target_index = first + passed
+            assert env._drive_points() == points
+        assert set(env._drive_points()) <= set(DRIVE_POINTS["wall_run_double"])
+    finally:
+        env.close()
+    env, info, first = course("ledge")
+    try:
+        ledge = next(a for a in env._actors if isinstance(a, LedgeActor))
+        env._target_index = int(np.argmin(np.abs(env._waypoints[:, 0] - ledge.waypoint_x)))
+        assert env._drive_points() == ()
+        ledge.caught = True
+        assert env._drive_points() == ("catch",)
+        ledge.knee_topped = True
+        assert env._drive_points() == DRIVE_POINTS["ledge"]
+    finally:
+        env.close()
+    env, info, first = course("recovery_roll")
+    try:
+        roll = next(a for a in env._actors if isinstance(a, RollActor))
+        env._target_index = int(np.argmin(np.abs(env._waypoints[:, 0] - roll.waypoint_xs[0])))
+        assert env._drive_points() == ()
+        roll.touchdown_steps, roll.rolled = 3, True
+        assert env._drive_points() == DRIVE_POINTS["recovery_roll"]
+    finally:
+        env.close()
+
+
 @pytest.mark.parametrize("difficulty, modules", [(0.0, 4), (0.05, 4), (0.125, 5), (0.5, 6), (0.9, 8), (1.0, 8)])
 def test_procedural_courses_grow_from_four_to_eight_modules(difficulty, modules):
     cfg = tasks.parkour_cfg()
@@ -1347,14 +1450,15 @@ def test_climb_rises_straight_from_the_floor_edge(difficulty):
 
 @pytest.mark.parametrize("difficulty", [0.0, 1.0])
 def test_gap_stays_within_a_long_stride(difficulty):
-    from g1_parkour.terrain.parkour import Cursor, mod_gap
+    from g1_parkour.terrain.parkour import GAP_EASE, Cursor, mod_gap
 
     widths = []
     for seed in range(50):
         cursor = Cursor(x=5.0)
         landing = mod_gap(np.random.default_rng(seed), difficulty, cursor).boxes[0]
         widths.append(landing.pos[0] - landing.size[0] - 5.0)
-    nominal = 1.2  # at every d since 2026-11-15 (0.3 m at d = 0 before)
+    nominal = 1.2 * GAP_EASE  # 1.2 at every d since 2026-11-15 (0.3 m at d = 0 before); half from 2026-12-14
+    assert GAP_EASE == 0.5
     assert nominal * 0.9 - 1e-9 <= min(widths) and max(widths) <= nominal * 1.1 + 1e-9
     assert max(widths) < 1.35  # a running jump at d = 1 (1.2 m from 2026-11-12, 0.8 m before)
 
@@ -2421,13 +2525,13 @@ def test_stages_without_ceilings_keep_one_height_floor(cfg_factory):
 
 @pytest.mark.parametrize("difficulty", [0.0, 0.25, 0.5, 0.75, 1.0])
 def test_long_gaps_land_lower_the_longer_they_are(difficulty):
-    from g1_parkour.terrain.parkour import Cursor, mod_gap
+    from g1_parkour.terrain.parkour import GAP_EASE, Cursor, mod_gap
 
     offsets = []
     for seed in range(60):
         cursor = Cursor(x=5.0, z=1.0)
         landing = mod_gap(np.random.default_rng(seed), difficulty, cursor).boxes[0]
-        offsets.append(landing.top_z - 1.0)
+        offsets.append((landing.top_z - 1.0) / GAP_EASE)  # as built at full difficulty, then eased
     if difficulty >= 0.5:  # never higher; the longer the gap the lower, at most 0.35 m down
         t = (difficulty - 0.5) / 0.5
         assert min(offsets) >= -(0.075 + 0.275 * t) - 1e-9
@@ -2578,7 +2682,8 @@ def test_match_action_scale_keeps_a_checkpoints_unclipped_targets(tmp_path):
             policy.action_net.weight.mul_(0.1)
             policy.action_net.bias.mul_(0.1)
         obs = th.randn(32, 6)
-        old_scale = env.action_scales(1.0, {"hip_y": 1.3, "knee": 1.4})
+        trained = {k: v for k, v in env.cfg.joint_action_scale.items() if k not in ("shoulder1", "shoulder2", "elbow")}
+        old_scale = env.action_scales(1.0, trained)  # the body, its arms at 1.0
         new_scale = env.action_scales(env.cfg.position_action_scale, env.cfg.joint_action_scale)
         with th.no_grad():
             before = old_scale * np.clip(policy.action_net(obs).numpy(), -1, 1)
@@ -2586,7 +2691,7 @@ def test_match_action_scale_keeps_a_checkpoints_unclipped_targets(tmp_path):
 
         assert match_action_scale(policy, tmp_path / "final.zip", env) == []  # no run config: untouched
         (tmp_path / "run_config.json").write_text(json.dumps(
-            {"environment": {"position_action_scale": 1.0, "joint_action_scale": {"hip_y": 1.3, "knee": 1.4}}}))
+            {"environment": {"position_action_scale": 1.0, "joint_action_scale": trained}}))
         rescaled = match_action_scale(policy, tmp_path / "final.zip", env)
         arms = {env.model.actuator(i).name.split("_", 1)[1] for i, _, _ in rescaled}
         assert arms == {"shoulder1", "shoulder2", "elbow"} and len(rescaled) == 6
@@ -2596,6 +2701,65 @@ def test_match_action_scale_keeps_a_checkpoints_unclipped_targets(tmp_path):
         np.testing.assert_allclose(after, before, atol=1e-5)
         np.testing.assert_allclose(noise_after, noise_before, rtol=1e-5)
         assert match_action_scale(policy, tmp_path / "final.zip", env)  # the run config still says 1.0
+    finally:
+        env.close()
+
+
+def test_trained_action_range_keeps_a_widened_actions_old_reach():
+    """A widened action clipped to old / new of its bounds reaches what the old scale did; others,
+    and a narrowed one, keep the action space's; TrainedRangePolicy clips predict to it."""
+    from g1_parkour.checkpoints import TrainedRangePolicy, trained_action_range
+
+    low, high = trained_action_range([(1, 1.4, 2.0), (2, 2.0, 1.0)], -np.ones(3), np.ones(3))
+    np.testing.assert_allclose(low, [-1.0, -0.7, -1.0])
+    np.testing.assert_allclose(high, [1.0, 0.7, 1.0])
+    assert 2.0 * high[1] == pytest.approx(1.4)  # the old scale's reach
+
+    class Model:
+        tag = "kept"
+
+        def predict(self, observation, deterministic=True):
+            return np.array([0.9, -1.0, 1.0]), None
+
+    policy = TrainedRangePolicy(Model(), low, high)
+    np.testing.assert_allclose(policy.predict(None)[0], [0.9, -0.7, 1.0])
+    assert policy.tag == "kept"
+
+
+def test_match_last_action_inputs_keeps_the_normalised_observation(tmp_path):
+    """After a rescale the last action reads old / new of its value for the same target; its
+    normaliser's mean and variance follow, so the policy sees the same normalised input."""
+    import json
+
+    from stable_baselines3.common.running_mean_std import RunningMeanStd
+
+    from g1_parkour.checkpoints import action_scale_changes, match_last_action_inputs
+    from g1_parkour.env import ParkourEnv
+
+    env = ParkourEnv(tasks.run_cfg())  # the one body's knee 2.3: a 1.4 checkpoint's knees rescale
+    try:
+        (tmp_path / "run_config.json").write_text(json.dumps(
+            {"environment": {"position_action_scale": 1.0, "joint_action_scale": {**env.cfg.joint_action_scale,
+             "knee": 1.4}}}))
+        changes = action_scale_changes(tmp_path / "final.zip", env)
+        assert {env.model.actuator(i).name.split("_", 1)[1] for i, _, _ in changes} == {"knee"}
+        size = env.observation_space.shape[0]
+        rng = np.random.default_rng(0)
+        normalizer = type("Normalizer", (), {})()
+        normalizer.obs_rms = RunningMeanStd(shape=(size,))
+        normalizer.obs_rms.mean = rng.normal(size=size)
+        normalizer.obs_rms.var = rng.uniform(0.5, 2.0, size=size)
+        normalize = lambda obs: (obs - normalizer.obs_rms.mean) / np.sqrt(normalizer.obs_rms.var + 1e-8)  # noqa: E731
+        obs = rng.normal(size=size)
+        before = normalize(obs)
+        indices = match_last_action_inputs(normalizer, changes, env)
+        frames = max(1, env.cfg.observation.history_length)
+        assert len(indices) == 2 * frames
+        rescaled = obs.copy()
+        for index, (_, old, new) in zip(indices, changes * frames):
+            rescaled[index] *= old / new  # the same target, read back on the new scale
+        np.testing.assert_allclose(normalize(rescaled), before, atol=1e-6)
+        assert match_last_action_inputs(None, changes, env) == [] and match_last_action_inputs(normalizer, [], env) == []
     finally:
         env.close()
 
@@ -2687,11 +2851,15 @@ def test_an_interrupt_collects_the_step_the_workers_are_still_answering():
     from scripts import train
 
     calls = []
-    inner = SimpleNamespace(waiting=True, step_wait=lambda: calls.append("step_wait"))
+
+    def worker(name, replying):  # a pipe to a worker: still to reply to the step, or read already
+        return SimpleNamespace(poll=lambda timeout: replying, recv=lambda: calls.append(name))
+
+    inner = SimpleNamespace(waiting=True, remotes=[worker("a", True), worker("b", False), worker("c", True)])
     train.finish_pending_step(SimpleNamespace(venv=inner))  # through a VecNormalize-style wrapper
-    assert calls == ["step_wait"]
-    train.finish_pending_step(SimpleNamespace(venv=SimpleNamespace(waiting=False, step_wait=lambda: calls.append("x"))))
-    assert calls == ["step_wait"]  # nothing pending, nothing collected
+    assert calls == ["a", "c"] and not inner.waiting  # only the replies still to come
+    train.finish_pending_step(SimpleNamespace(venv=SimpleNamespace(waiting=False, remotes=[worker("x", True)])))
+    assert calls == ["a", "c"]  # nothing pending, nothing collected
 
 
 def test_reset_std_sets_every_action_std_of_a_resumed_policy():
@@ -2716,9 +2884,27 @@ def test_climb_trains_with_wider_exploration_unless_flags_say_otherwise(tmp_path
         parser.add_argument("--max-std", type=float, default=0.35)
         return train.parse_with_task_defaults(parser, list(argv))
 
-    assert (parse("Procedural").ent_coef, parse("Procedural").max_std) == (0.002, 0.35)
+    assert (parse("Procedural").ent_coef, parse("Procedural").max_std) == (0.001, 0.35)  # 0.0.25 on
+    def rates(task):  # a parser each, as train.py has (parse_with_task_defaults sets its defaults)
+        parser = argparse.ArgumentParser()
+        parser.add_argument("task")
+        parser.add_argument("--learning-rate", type=float, default=1e-4)
+        parser.add_argument("--distill-epochs", type=int, default=1)
+        args = train.parse_with_task_defaults(parser, [task])
+        return args.learning_rate, args.distill_epochs
+
+    assert rates("Procedural") == (5e-5, 2) and rates("Climb") == (1e-4, 1)  # 2026-12-07: all 320 steps
+    assert rates("RecoveryRoll") == (3e-5, 1)  # recovery_roll_0.0.6
+    drive = argparse.ArgumentParser()
+    drive.add_argument("task")
+    drive.add_argument("--teacher-drive", type=float, default=0.0)
+    assert train.parse_with_task_defaults(drive, ["Procedural"]).teacher_drive == 0.5  # procedural_0.0.32
+    drive.add_argument("--teacher-drive-held", type=float, default=0.0)
+    assert train.parse_with_task_defaults(drive, ["Procedural"]).teacher_drive_held == 0.3  # procedural_0.0.39
+    assert tasks.TASKS["Procedural"]().events.stage_set_weights["wall_run_double_a"] == 4.0
     assert (parse("Climb").ent_coef, parse("Climb").max_std) == (0.002, 0.4)
     assert parse("Climb", "--ent-coef", "0.002").ent_coef == 0.002  # a flag still wins
+    assert parse("Procedural", "--ent-coef", "0.002").ent_coef == 0.002
     # The std is reset once, coming from another task, never on a Climb checkpoint.
     for task in ("Procedural", "Climb"):
         (tmp_path / task).mkdir()
@@ -2758,3 +2944,28 @@ def test_cat_leap_task_is_one_cat_leap_with_climbs_observations_and_a_fast_run_u
         finally:
             env.close()
     assert "CatLeap" in tasks.TASKS
+
+
+def test_procedurals_teachers_come_from_its_table_unless_named():
+    """``TASK_TEACHERS`` (2026-12-07): Procedural's specialists and their coefficients without a
+    ``--distill-from``; one names every teacher itself (the table's coefficients never pair with
+    others), ``--no-teachers`` has none, and a task without a table gets none."""
+    from types import SimpleNamespace
+
+    from scripts import train
+
+    def teachers(task="Procedural", distill_from=None, coef=(1.0,), none=False):
+        args = SimpleNamespace(task=task, distill_from=distill_from, distill_coef=list(coef), no_teachers=none)
+        train.apply_task_teachers(args)
+        return args.distill_from, args.distill_coef
+
+    names, coefs = teachers()
+    assert [str(train.ROOT / c) for c in train.PROCEDURAL_TEACHERS] == names
+    assert coefs == list(train.PROCEDURAL_TEACHERS.values()) and all(Path(n).exists() for n in names)
+    # From procedural_0.0.39 (the user, 2026-12-17): the ledge's teacher at 6, catastrophic_fall_0.0.7.
+    assert train.PROCEDURAL_TEACHERS["models/climb_0.0.23/final.zip"] == 6.0
+    assert "models/catastrophic_fall_0.0.7/final.zip" in train.PROCEDURAL_TEACHERS
+    assert not any("catastrophic_fall_0.0.6" in c for c in train.PROCEDURAL_TEACHERS)
+    assert teachers(coef=(2.0,))[1] == [2.0]  # one coefficient for all, as given
+    assert teachers(distill_from=["models/x/final.zip"]) == (["models/x/final.zip"], [1.0])
+    assert teachers(none=True) == (None, [1.0]) and teachers(task="Climb") == (None, [1.0])

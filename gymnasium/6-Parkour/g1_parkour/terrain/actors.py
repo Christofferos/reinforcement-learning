@@ -22,6 +22,8 @@ from __future__ import annotations
 import mujoco
 import numpy as np
 
+from ..keyframe_clip import head_angle, head_turn_rate
+
 GRAVITY = 9.81
 
 
@@ -57,6 +59,11 @@ class Actor:
     def mantling(self, env) -> bool:
         return False
 
+    def suspends_fall_rules(self, env) -> bool:
+        """Whether the height and tilt endings are off now: a move made low or upside down on purpose
+        (``RollActor``'s roll in Procedural, where they are on elsewhere)."""
+        return False
+
     def holds_speed(self, env) -> bool:
         return False
 
@@ -66,6 +73,16 @@ class Actor:
     def terminates(self, env) -> str:
         """A termination reason this module imposes now (like ``"too_slow"``), or ``""``."""
         return ""
+
+    def stall_is_fall(self, env) -> bool:
+        """Whether a stall now is charged as a fall (``RewardCfg.fall_penalty``): the roll's landing
+        stood on (``RollActor``)."""
+        return False
+
+    def drive_points(self, env) -> tuple[str, ...]:
+        """The points along this module's move passed in this episode, of those a teacher driving
+        it hands back at (``env.DRIVE_POINTS``, ``ParkourEnv._drive_points``): none by default."""
+        return ()
 
     def markers(self, env) -> list[dict]:
         return []
@@ -634,6 +651,445 @@ class StepActor(Actor):
         return self.x_range[0] <= float(env.data.qpos[0]) <= self.x_range[1]
 
 
+class GetUpActor(StepActor):
+    """Where the catastrophic-fall specialist lies fallen and gets up (2026-12-02, the user): a
+    ``StepActor`` on a flat pad (``terrain.parkour.mod_fall_pad``) whose stage poses (``climb_starts.
+    GET_UP``, from lying to standing) start and are scored around its spot, ``riser_x`` along the
+    course on its floor ``top_z``. Its one waypoint, the pad's end, counts only once the robot has
+    stood ``STAND_HOLD`` s on its feet alone (``stood``), wherever on the pad, not by distance. While
+    it is down (that waypoint active, not yet stood), stalling never ends the episode,
+    only getting up pays (``mantling``, under ``RewardCfg.mantle_climb_only``) and an upward pull of
+    ``ParkourEnv._assist`` of its weight helps lift the torso (``before_step``), faded out as the
+    torso nears standing height: the assist curriculum of HoST (Huang et al. 2025), annealed by the
+    env as the get-ups pass (``ParkourEnv._update_assist``)."""
+
+    SKILL = "fall_pad"
+    """Its module's skill (``terrain.parkour.mod_fall_pad``), whose results anneal the assist."""
+    STAND_HOLD = 1.0
+    """Seconds standing (``standing``) before the spot's waypoint counts (the user, 2026-12-02)."""
+    STAND_HEIGHT = 0.85
+    """Share of ``ParkourEnvCfg.nominal_base_height`` the torso must stand over the floor."""
+    STAND_UPRIGHT = 0.9
+    """The torso's up axis at least this far up (cos ~26 deg)."""
+    SEEN_WAYPOINTS = (1.5, 3.5)
+    """Metres ahead of its spot of the waypoints the robot sees while down on the pad (its end, then
+    the course's finish): what a get-up on a course shows in their place (``ParkourEnv._fall_down``).
+    Courses' own, 5-10 m on, left the CatastrophicFall teacher lying still on a flat run, where the
+    same fallen states moved onto the pad stood up in ~2 s (2026-12-03)."""
+
+    def __init__(self, riser_x: float, y: float, top_z: float, waypoint_xs: tuple[float, ...],
+                 reach: float = 2.0, past: float = 2.0):
+        super().__init__(riser_x, y, top_z, 0.0, waypoint_xs, stage_set="get_up", reach=reach, past=past)
+        self.stood_steps = 0
+        self.up = False
+        self.applied = 0.0  # newtons of assist on the torso now, taken back before the next
+
+    def reset(self, env) -> None:
+        self.stood_steps, self.up, self.applied = 0, False, 0.0
+
+    def down(self, env) -> bool:
+        """Whether the robot has yet to get up here: its waypoint the active one, not stood."""
+        return not self.up and env._staged_for(env._target_index) is self
+
+    def standing(self, env) -> bool:
+        """On its feet on the pad (``standing_on``)."""
+        return self.standing_on(env, self.top_z)
+
+    @classmethod
+    def standing_on(cls, env, floor_z: float) -> bool:
+        """On its feet over a floor at ``floor_z``: torso ``STAND_HEIGHT`` of standing height over
+        it, upright, and no robot part but the feet touching the terrain. Also what ends a get-up
+        on a course (``ParkourEnv._get_up_step``)."""
+        upright = float(env.data.xmat[env._root_body_id, 8])
+        return (float(env.root_pos[2]) - floor_z >= cls.STAND_HEIGHT * env.cfg.nominal_base_height
+                and upright >= cls.STAND_UPRIGHT and not env._touching_terrain(env._non_foot_geom_ids))
+
+    def stood(self, env) -> bool:
+        """Called once a step while its waypoint is the active one: whether the robot has now stood
+        ``STAND_HOLD`` s in a row."""
+        self.stood_steps = self.stood_steps + 1 if self.standing(env) else 0
+        self.up = self.stood_steps * env.dt >= self.STAND_HOLD - 1e-9
+        return self.up
+
+    def assist(self, env) -> float:
+        """Newtons of upward pull on the torso: ``env._assist`` of the robot's weight while down,
+        fading to none from ``STAND_HEIGHT`` of standing height to standing."""
+        share = env._assist if self.down(env) else 0.0
+        if share <= 0.0:
+            return 0.0
+        stand = env.cfg.nominal_base_height
+        height = float(env.root_pos[2]) - self.top_z
+        fade = np.clip((stand - height) / ((1.0 - self.STAND_HEIGHT) * stand), 0.0, 1.0)
+        return float(share * fade * env._robot_weight())
+
+    def before_step(self, env) -> None:
+        force = self.assist(env)
+        env.data.xfrc_applied[env._root_body_id, 2] += force - self.applied
+        self.applied = force
+
+    def holds_stall(self, env) -> bool:
+        return self.down(env)
+
+    def mantling(self, env) -> bool:
+        return self.down(env)
+
+
+class RollActor(StepActor):
+    """Where the recovery-roll specialist drops off a platform and rolls (2026-12-04, the user): a
+    ``StepActor`` at the platform's edge (``terrain.parkour.mod_recovery_roll``), ``riser_x`` the
+    edge, ``top_z`` the landing's floor and ``rise`` the drop to it, whose stage poses (``climb_starts.
+    RECOVERY_ROLL``, from the crouch at the edge through the roll to standing) start and are scored
+    from ``reach`` before the edge to ``past`` beyond it. Its one waypoint, the landing's end, counts
+    only once the robot has rolled (``rolled``: the trunk down on the landing, its head no higher
+    than its hips) and then stood ``STAND_HOLD`` s on its feet alone (``stood``), wherever on the
+    landing: a stiff landing that stays up never passes, nor a roll that ends lying down.
+
+    Only a roll over the head counts (``over``, 2026-12-09, the user): the trunk's up axis must have
+    turned forward through head-down in the course's vertical plane (``turn``) when the back takes
+    the floor and when the robot stands, and once rolled it must not lie on its stomach (``prone``):
+    from the over, back and sit starts recovery_roll_0.0.8 turned onto it 12/12 and stood facing back
+    up the course. Down on the landing and up again any other way ends the episode ``no_roll``
+    (``terminates``)."""
+
+    SKILL = "recovery_roll"
+    ENDINGS = ("no_roll", "bad_landing", "slow_get_up", "turned_around", "turned_over")
+    """``terminates``' endings, each charged as a fall (``ParkourEnv.step``)."""
+    OVER_TURN = np.pi
+    """Radians of forward head turn (``turn``) the roll must have made: past head-down. Along the
+    stage poses the head angle runs edge 0.6, land 0.9, reach 1.9, shoulder 2.6, over 4.1, back 4.4,
+    sit 7.4, standing 2pi. recovery_roll_0.0.8 (20/20 goals) fell forward, twisted onto its back
+    (~1.6), turned onto its stomach and pushed up with the get-up it knew, standing at ~0: its forward
+    turn about the lateral axis came to 1.5-3.3 rad in 36/36 deterministic runs, its turn about the
+    course's long axis 3.3-4.7."""
+    STAND_HOLD = 0.5
+    """Seconds standing (``GetUpActor.standing_on``) after the roll before the waypoint counts."""
+    ROLLED_HEIGHT = 0.45
+    """Metres over the landing the root must come down to while rolling (standing it is ~1.26 m,
+    a deep squat's 0.54, on hands and knees 0.47)."""
+    ROLLED_UPRIGHT = 0.3
+    """The trunk's up axis no further up than this (cos ~73 deg) at the same time: the trunk over
+    on the shoulder or the back, not a crouch."""
+    BACK_GEOMS = ("torso1", "uwaist", "lwaist", "right_uarm1", "left_uarm1")
+    """The trunk's geoms and the upper arms (the shoulder blades' place on this body: the back pose
+    rests on an upper arm, chest up), one of which must touch the terrain with the chest plainly
+    facing up (``CHEST_UP``) for the roll to count (2026-12-06). recovery_roll_0.0.3 passed 20/20 landing on
+    its shins and chest, head down, and popping up in 0.6 s, which the height and tilt alone took
+    for a roll."""
+    CHEST_UP = 0.5
+    """The chest's (the trunk's x axis's) world z at least this (cos 60 deg): on the back, the chest
+    plainly facing up, not on the side or face down. 0.0 until 2026-12-08 (the user): with it a
+    shoulder touched down while still inverted counted, and from the shoulder and the reach starts
+    recovery_roll_0.0.7 dipped a shoulder to the floor at 0.35 s (trunk up axis -0.4, chest 0.04),
+    was called rolled, and stood up with the get-up it already knew. Nor had any earlier run rolled:
+    0.0.4's "tumble" from the shoulder, credited 3/8, lands on the shoulder and turns onto the
+    stomach (chest -0.98), never onto the back."""
+    TRUNK_GEOMS = BACK_GEOMS[:3]
+    """The trunk's own geoms, one of which lies on the floor when the robot lies on its stomach (``on_front``)."""
+    SHIN_GEOMS = ("right_shin1", "left_shin1")
+    """Geoms that may touch with the feet at the touchdown (``_touch_down``): at 11-15 m/s down the
+    body falls ~0.2 m in a control step, and the reference clip's own landing folds the shins onto
+    the floor the step after the soles (2026-12-10)."""
+    LANDING_ZONE = 2.5
+    """Metres over the landing under which the root's first terrain contact past the edge is the
+    touchdown (``touchdown_steps``): the tower's top is 7 m or more over it."""
+    PRONE_HOLD = 0.2
+    """Seconds lying on the stomach (``on_front``) in a row that end the episode, before the roll or
+    after it (``prone``; 2026-12-10, the user: recovery_roll_0.0.10 landed on its hands and chest
+    and lay there ~0.8 s before it rolled). The clip's shoulder entry passes no such state."""
+    ROLL_WINDOW = 1.5
+    """Seconds from the touchdown the roll must count within (``rolled``), or ``no_roll``: straight
+    from the feet into the roll (the user, 2026-12-10). The reference clip takes ~1.1 s."""
+    UP_WINDOW = 2.5
+    """Seconds from the roll counting the robot must be up within (``STAND_HOLD`` included), or
+    ``slow_get_up``: recovery_roll_0.0.10 lay on its side and got up over its hands and knees, ~2 s
+    rolled to up (2026-12-10). The clip's back to standing is ~1.9 s, the hold 0.5 s more."""
+    FACING = np.cos(np.radians(45.0))
+    """Standing up must face on down the course: the trunk's forward axis within 45 deg of it
+    (``facing``), or ``turned_around`` (the user, 2026-12-10: a get-up from the seat to standing
+    without turning around)."""
+    FACE_DOWN_UPRIGHT = 0.15
+    """After the roll the trunk may never lie face down (``face_down``): the chest toward the floor
+    (``CHEST_UP``) with the trunk's up axis this near level or below (cos ~81 deg), lying or propped
+    on the hands, or the episode ends ``turned_over`` (the user, 2026-12-10: up from the seat forward,
+    not turned over onto the chest). recovery_roll_0.0.11 at 4.5 h, from the seat and even from the
+    clip's last frames already up, sat down, turned face down (up axis 0.1 to -0.25, chest -0.98),
+    spun about the vertical and pushed up, with nothing but hands, forearms, thighs and shins on the
+    floor, so ``on_front`` never saw it. The clip leans furthest at the squat: up 0.71 (at the old
+tucked-forward seat, until 2026-12-12: up 0.44, chest -0.9)."""
+    PAID_TURN = 2 * np.pi + 0.9
+    """Radians of ``turn`` up to which ``roll_turn`` pays (``turn_paid``): just past the furthest the
+    clip leans after the roll, the squat's (head angle 2 pi + 0.78; the seat, upright from 2026-12-12,
+    is 2 pi - 0.08), from where getting up turns the head back, never on. 2 pi + 1.2 until 2026-12-12,
+    just past the old tucked-forward seat's 2 pi + 1.11.
+    Until 2026-12-10 it paid any forward turn while down, and recovery_roll_0.0.11 earned it again by
+    diving from the seat onto its chest, then spinning to face back up the course and pushing up,
+    which turns the head forward a second time."""
+    TUCK_FROM = 0.65
+    """Metres the feet (their bodies) may be ahead of the hips (``RobotSpec.lower_body``) along the
+    course at most where ``roll_tuck`` starts counting: the seat's (0.64), so stretching the legs out
+    first earns nothing more."""
+    TUCK_AHEAD = 0.18
+    """Metres ahead of the hips the feet come in to in the tuck (``roll_push``, 0.18), where
+    ``roll_tuck`` stops paying. recovery_roll_0.0.14 sat with them 0.49-0.65 m out, the centre of mass
+    0.4-0.46 m behind them, and never got up from there; from the tuck it stood 8/8 (2026-12-12)."""
+    ROLLED_STAGES = ("roll_over", "roll_back", "roll_sit", "roll_push", "roll_squat")
+    LANDED_STAGES = ("roll_land", "roll_reach", "roll_shoulder", *ROLLED_STAGES)
+    """Stage starts already on the landing: their touchdown (``touchdown_steps``) is the start."""
+    """Stage starts at or past the roll's middle, which count as rolled from the start
+    (``reset``): recovery_roll_0.0.1 (8 h) passed nothing, its exit starts standing up and running
+    on into ``no_roll`` because the roll was never seen (the user, 2026-12-05)."""
+
+    def __init__(self, riser_x: float, y: float, top_z: float, rise: float, waypoint_xs: tuple[float, ...],
+                 reach: float = 1.5, past: float = 4.5):
+        super().__init__(riser_x, y, top_z, rise, waypoint_xs, stage_set="recovery_roll", reach=reach, past=past)
+        self.rolled = False
+        self.just_rolled = False  # rolled this very step: the one-off bonus (milestone)
+        self.stood_steps = 0
+        self.up = False
+        self.turn: float | None = None
+        """Radians the trunk's head has turned forward (``head_angle``, unwrapped by ``forward_turn_rate``)
+        since its waypoint became the active one; a start past the roll's middle has made a turn already."""
+        self.went_down = False  # low on the landing past the edge since, in any posture
+        self.prone = False  # lain on the stomach ``PRONE_HOLD`` s (``on_front``): the episode ends
+        self.prone_steps = 0
+        self.touchdown_steps: int | None = None
+        """Steps since the first terrain contact on the landing (``LANDING_ZONE``); None before it."""
+        self.bad_landing = False  # that first contact was not the feet alone
+        self.rolled_steps = 0  # steps since the roll counted
+        self.turned_over = False  # face down after the roll (``face_down``): the episode ends
+        self.tuck_best: float | None = None  # the feet's closest yet to the hips, for roll_tuck (``tuck_gain``)
+
+    def reset(self, env) -> None:
+        stage = getattr(env, "_start_stage", None)
+        self.rolled = stage in self.ROLLED_STAGES
+        self.just_rolled = False
+        self.stood_steps, self.up = 0, False
+        self.turn, self.went_down = None, self.rolled  # turn: set at the first ``stood``, the pose in place
+        self.prone, self.prone_steps = False, 0
+        self.touchdown_steps = 0 if stage in self.LANDED_STAGES else None
+        self.bad_landing, self.rolled_steps = False, 0
+        self.turned_over = False
+        self.tuck_best = None
+
+    def drive_points(self, env) -> tuple[str, ...]:
+        """Off the tower's edge, touched down on the landing (``touchdown_steps``), rolled."""
+        took_off = self.touchdown_steps is not None or float(env.data.qpos[0]) > self.riser_x
+        return tuple(name for name, passed in (("takeoff", took_off), ("touchdown", self.touchdown_steps is not None),
+                                               ("rolled", self.rolled)) if passed)
+
+    @staticmethod
+    def head_angle(env) -> float:
+        """The trunk's up axis's angle in the course's vertical plane (``keyframe_clip.head_angle``):
+        0 standing, pi/2 face down head first, +-pi head down."""
+        return head_angle(env.data.xmat[env._root_body_id])
+
+    @staticmethod
+    def forward_turn_rate(env) -> float:
+        """rad/s ``head_angle`` changes (``keyframe_clip.head_turn_rate``): the trunk's turn about the
+        course's lateral axis as it moves the head over, not a twist about the trunk's own length
+        (``roll_turn`` pays it, ``turn`` sums it); 0 while the up axis points sideways."""
+        rot = env.data.xmat[env._root_body_id].reshape(3, 3)
+        return head_turn_rate(rot, rot @ env.data.qvel[3:6])  # a free root's rate is in its own frame
+
+    @property
+    def over(self) -> bool:
+        """The head has turned forward over (``OVER_TURN``)."""
+        return self.turn is not None and self.turn >= self.OVER_TURN
+
+    def down(self, env) -> bool:
+        """Rolled on the landing and not yet up again, its waypoint the active one."""
+        return self.rolled and not self.up and env._staged_for(env._target_index) is self
+
+    def turn_paid(self, env) -> bool:
+        """Whether ``roll_turn`` pays now: down after the roll (``down``) and the head not yet turned
+        past the seat (``PAID_TURN``)."""
+        return self.down(env) and self.turn is not None and self.turn < self.PAID_TURN
+
+    def tuck_gain(self, env) -> float:
+        """Metres the feet have come in toward the hips this step past their closest yet, for
+        ``roll_tuck`` (the user, 2026-12-12: the feet in to the butt, to bring the centre of mass over
+        them): down after the roll (``down``) with a foot on the floor, the feet's bodies' mean ahead of
+        the hips (``RobotSpec.lower_body``) along the course, counted from ``TUCK_FROM`` at most in to
+        ``TUCK_AHEAD``. Only a new closest pays, so drawing the feet out and in again earns nothing;
+        the first such step only sets it."""
+        if not self.down(env) or not env._foot_contacts().any():
+            return 0.0
+        feet = float(env.data.xpos[env._foot_body_ids][:, 0].mean())
+        ahead = float(np.clip(feet - env.data.xpos[env._lower_body_id][0], self.TUCK_AHEAD, self.TUCK_FROM))
+        if self.tuck_best is None:
+            self.tuck_best = ahead
+            return 0.0
+        gain = max(0.0, self.tuck_best - ahead)
+        self.tuck_best = min(self.tuck_best, ahead)
+        return gain
+
+    def holds_stall(self, env) -> bool:
+        """No stall while down after the roll, as on the get-up's pad (``GetUpActor``): getting up
+        from the back took recovery_roll_0.0.1's starts longer than the 3.75 s stall clock, every
+        one of them (2026-12-05)."""
+        return self.down(env)
+
+    def holds_speed(self, env) -> bool:
+        """The speed command is 0 from the edge until the robot is up again after the roll, as a
+        ledge's is for its climb: the landing is scored by the poses and the waypoint, not by speed.
+        Until 2026-12-05 the landing asked the run-off's 2.5 m/s, and recovery_roll_0.0.2 (8 h)
+        sprinted it stiff for ~380 of ``velocity_tracking`` where the ~3 s of a roll and the get-up
+        after it cost 300-440 of ``speed_shortfall``: whole runs ended ``no_roll`` 20/20 throughout."""
+        return (not self.up and env._staged_for(env._target_index) is self
+                and self.riser_x <= float(env.data.qpos[0]) <= self.x_range[1])
+
+    def mantling(self, env) -> bool:
+        """The roll counts as a climb from the edge until the robot is up again (``holds_speed``'s
+        span): under ``RewardCfg.mantle_climb_only`` only the move's own terms are paid there (the
+        pose line, progress, the waypoint, falls, impacts, the head), as on a ledge climb or the
+        get-up's pad. Until 2026-12-07 (the user) the standing terms charged a roll for being one:
+        ``upright``, ``heading``, ``base_height_low`` and ``angular_velocity``, about -70 over a
+        rolled episode of recovery_roll_0.0.4 against +25 for all of its terms there."""
+        return self.holds_speed(env)
+
+    def suspends_fall_rules(self, env) -> bool:
+        """No height or tilt ending from the edge until the robot is up again (``holds_speed``'s span):
+        the roll is upside down. RecoveryRoll turns both off everywhere; Procedural, which keeps them
+        on its other modules, takes the roll by distillation (2026-12-14, the user). The roll's own
+        endings (``ENDINGS``) still apply."""
+        return self.holds_speed(env)
+
+    def bind(self, env) -> None:
+        self._back_geoms = frozenset(env.model.geom(name).id for name in self.BACK_GEOMS)
+        self._trunk_geoms = frozenset(env.model.geom(name).id for name in self.TRUNK_GEOMS)
+        self._foot_geoms = frozenset(g for geoms in env._foot_geom_ids for g in geoms)
+        self._above_shin_geoms = frozenset(env._non_foot_geom_ids) - {env.model.geom(name).id for name in self.SHIN_GEOMS}
+
+    def _lying_chest(self, env, geoms) -> float | None:
+        """The chest's (the trunk's x axis's) world z while lying on the landing past the edge: the
+        trunk low and over past ~73 deg with one of ``geoms`` on the terrain; else None."""
+        rot = env.data.xmat[env._root_body_id]
+        upright, chest_up = float(rot[8]), float(rot[6])  # the trunk's z and x axes' world z
+        lying = (float(env.data.qpos[0]) > self.riser_x and float(env.root_pos[2]) - self.top_z <= self.ROLLED_HEIGHT
+                 and upright <= self.ROLLED_UPRIGHT and env._touching_terrain(geoms))
+        return chest_up if lying else None
+
+    def rolling_now(self, env) -> bool:
+        """The back down on the landing past the edge: the trunk low and over past ~73 deg, one of
+        its geoms on the terrain, and the chest not facing the floor."""
+        chest_up = self._lying_chest(env, self._back_geoms)
+        return chest_up is not None and chest_up >= self.CHEST_UP
+
+    def on_front(self, env) -> bool:
+        """Lying on the stomach on the landing: as ``rolling_now`` with the chest plainly toward the
+        floor and the trunk itself down (``TRUNK_GEOMS``). A roll comes out through the sit onto the
+        feet and never lies so."""
+        chest_up = self._lying_chest(env, self._trunk_geoms)
+        return chest_up is not None and chest_up <= -self.CHEST_UP
+
+    def face_down(self, env) -> bool:
+        """The chest toward the floor and the trunk level or head down (``FACE_DOWN_UPRIGHT``), whatever
+        touches the floor and wherever it faces: lying on the front or propped over it on the hands."""
+        rot = env.data.xmat[env._root_body_id]
+        return float(rot[6]) <= -self.CHEST_UP and float(rot[8]) <= self.FACE_DOWN_UPRIGHT
+
+    def standing(self, env) -> bool:
+        return GetUpActor.standing_on(env, self.top_z)
+
+    def facing(self, env) -> bool:
+        """The trunk's forward axis, level, within 45 deg of the course's direction (``FACING``)."""
+        rot = env.data.xmat[env._root_body_id]
+        forward, across = float(rot[0]), float(rot[3])  # the trunk's x axis's world x and y
+        return forward >= self.FACING * max(float(np.hypot(forward, across)), 1e-6)
+
+    def _touch_down(self, env) -> None:
+        """The touchdown's step count, from the first terrain contact low over the landing past the
+        edge (``LANDING_ZONE``), and whether that contact was not on the feet (``bad_landing``): no
+        foot down, or anything above the shins (``SHIN_GEOMS``) down with them: the hands, the knees'
+        thighs, the seat, the trunk or the head."""
+        if self.touchdown_steps is not None:
+            self.touchdown_steps += 1
+        elif (float(env.data.qpos[0]) > self.riser_x and float(env.root_pos[2]) - self.top_z < self.LANDING_ZONE
+              and env._touching_terrain(env._robot_geom_ids)):
+            self.touchdown_steps = 0
+            self.bad_landing = (not env._touching_terrain(self._foot_geoms)
+                                or env._touching_terrain(self._above_shin_geoms))
+
+    def stood(self, env) -> bool:
+        """Called once a step while its waypoint is the active one: whether the robot has rolled over
+        the head and has now stood ``STAND_HOLD`` s in a row since. ``stood_steps`` counts standing
+        once it has been down on the landing at all, rolled or not (``terminates``)."""
+        if self.turn is None:  # a start past the roll's middle has turned over once already
+            angle, along = self.head_angle(env), getattr(env, "_start_turn", None)
+            if along is not None:  # a reference clip's state: its own turn so far, jittered as the start was
+                self.turn = angle + 2 * np.pi * round((along - angle) / (2 * np.pi))
+            else:
+                self.turn = angle + (2 * np.pi if getattr(env, "_start_stage", None) in self.ROLLED_STAGES else 0.0)
+        else:
+            self.turn += self.forward_turn_rate(env) * env.dt
+        if not self.went_down:
+            self.went_down = (float(env.data.qpos[0]) > self.riser_x
+                              and float(env.root_pos[2]) - self.top_z <= self.ROLLED_HEIGHT)
+        self._touch_down(env)
+        if self.rolled:
+            self.rolled_steps += 1
+        elif self.over and self.rolling_now(env):
+            self.rolled, self.just_rolled = True, True
+        if self.rolled and not self.up and self.face_down(env):
+            self.turned_over = True
+        if not self.prone:
+            self.prone_steps = self.prone_steps + 1 if self.on_front(env) else 0
+            self.prone = self.prone_steps * env.dt >= self.PRONE_HOLD - 1e-9
+        self.stood_steps = self.stood_steps + 1 if (self.rolled or self.went_down) and self.standing(env) else 0
+        self.up = (self.rolled and self.over and not self.prone and self.facing(env)
+                   and self.stood_steps * env.dt >= self.STAND_HOLD - 1e-9)
+        return self.up
+
+    def milestone(self, env) -> bool:
+        """Once per episode, the step the robot first counts as rolled on the landing (not a start
+        past the roll): ``RewardCfg.ledge_milestone``'s one-off bonus, the roll itself paid (the user,
+        2026-12-08). recovery_roll_0.0.5 and 0.0.6, paid only by the poses, unlearned the tumble: a real
+        roll from the shoulder came no nearer than 0.54 m to the over pose (0.29 m reach), so it paid
+        -5 to -8 of ``stage_pose`` where flipping back the way it came paid +5, and both runs chose a
+        -40 stall over the goal 0.0.4 had reached."""
+        if not self.just_rolled:
+            return False
+        self.just_rolled = False
+        return True
+
+    def stall_is_fall(self, env) -> bool:
+        """A stall on the landing before the roll costs what ``no_roll`` does (the user, 2026-12-06):
+        recovery_roll_0.0.4 landed, stood still and waited for the stall, free, in 15/20 evaluation
+        episodes once running on cost 40."""
+        return (not self.rolled and env._staged_for(env._target_index) is self
+                and float(env.data.qpos[0]) > self.riser_x)
+
+    def terminates(self, env) -> str:
+        """``"no_roll"`` once the robot has run past the landing's end without rolling: a stiff
+        landing run on never passes, and procedural_0.0.29 played on the course (2026-12-05) ran
+        across the finish pad and off the end of the course, 1.5 s and 4 m later. Also once it has
+        been down on the landing and stood ``STAND_HOLD`` s without the head having gone over
+        (``over``) or after lying on the stomach (``prone``, 2026-12-09): recovery_roll_0.0.8's
+        twist onto the back and stomach and push-up.
+
+        From 2026-12-10 (the user: land on the feet, straight into the roll, up from the seat without
+        turning around): ``bad_landing`` once the touchdown was not the feet alone; ``no_roll`` once
+        lying on the stomach ``PRONE_HOLD`` s, before the roll too, or not rolled ``ROLL_WINDOW`` s
+        after the touchdown; ``slow_get_up`` not up ``UP_WINDOW`` s after the roll; ``turned_around``
+        stood up after the roll facing away from the course; ``turned_over`` face down after the roll
+        (``face_down``), as onto the chest to push up."""
+        if self.up or env._staged_for(env._target_index) is not self:
+            return ""
+        if self.bad_landing:
+            return "bad_landing"
+        if self.prone:
+            return "no_roll"
+        if self.turned_over:
+            return "turned_over"
+        if self.stood_steps * env.dt >= self.STAND_HOLD - 1e-9:  # up again, not by a roll over the head
+            return "turned_around" if self.rolled and self.over else "no_roll"
+        if self.rolled:
+            return "slow_get_up" if self.rolled_steps * env.dt > self.UP_WINDOW + 1e-9 else ""
+        if self.touchdown_steps is not None and self.touchdown_steps * env.dt > self.ROLL_WINDOW + 1e-9:
+            return "no_roll"
+        return "no_roll" if float(env.data.qpos[0]) > self.x_range[1] else ""
+
+
 class LedgeActor(Actor):
     """A ledge's rules while it is being climbed: from ``SCAN_REACH`` before the riser (the height
     scan's 1.4 m reach, so the robot sees the wall before any rule changes) to ``past`` metres
@@ -702,6 +1158,8 @@ class LedgeActor(Actor):
         """Both hands have gripped this episode (a catch)."""
         self.caught_now = False
         """This step's grips made the episode's first catch (``ledge_grip_spread``)."""
+        self.knee_topped = False
+        """A knee has been over the top's height since the catch (``drive_points``)."""
 
 
     PIT_FLOOR = 2.0
@@ -724,6 +1182,7 @@ class LedgeActor(Actor):
         self.gripping = [False] * len(self.grips)
         self.grip_steps = 0
         self.caught = self.caught_now = False
+        self.knee_topped = False
         for _, pin in self.grips:
             env.data.eq_active[pin] = 0
 
@@ -758,6 +1217,12 @@ class LedgeActor(Actor):
         self.grip_steps += any(self.gripping)
         self.caught_now = all(self.gripping) and not self.caught
         self.caught = self.caught or self.caught_now
+        if self.caught and not self.knee_topped:  # a knee over the top's edge after the catch
+            self.knee_topped = max(float(env.data.xpos[knee][2]) for knee in self.knees) > self.top_z
+
+    def drive_points(self, env) -> tuple[str, ...]:
+        """Caught (both hands gripping), then a knee over the top's height (``knee_topped``)."""
+        return tuple(name for name, passed in (("catch", self.caught), ("knee_on_top", self.knee_topped)) if passed)
 
     CATCH_ZONE = (0.06, 0.25, 0.03, 0.02)
     """``edge_catch``'s box for a hand's centre: from metres before the face to past it, and from

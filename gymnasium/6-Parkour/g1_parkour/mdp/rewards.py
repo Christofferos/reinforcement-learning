@@ -30,6 +30,27 @@ class RewardCfg:
     """Velocity-error tolerance in m/s for the exponential tracking reward."""
     waypoint_bonus: float = 10.0
     goal_bonus: float = 50.0
+    wall_plant_speed: float = 0.0
+    """Paid once, as a wall waypoint counts (a wall run's plant), by the root's forward speed then:
+    0 at ``wall_plant_speed_range``'s first value or slower, this weight at its second or faster,
+    linear between (2026-11-28; a take-off state reward, Yin et al. 2021). wall_run_0.0.20 planted
+    85 of 96 times from its own touchdowns but finished once: that plant at 3.39 m/s, the 84 that
+    fell at 2.48, the take-off pose's (16/16 finish) at 3.30. Its run-up braked from 2.8 to ~2.1 m/s
+    over the last 1.2 m: a slow, early plant earned the wall's waypoint, then fell."""
+    wall_plant_speed_range: tuple[float, float] = (2.8, 3.8)
+    """(2.4, 3.3) for wall_run_0.0.21, whose plants rose 2.48 → 3.15 m/s, many at the top, so it no
+    longer told the falls from the finishes (those at 3.77): moved up for wall_run_0.0.22 (2026-11-28)."""
+    touchdown_reach: float = 0.0
+    """Paid once a stage, at the policy's own first touchdown where a stage's pose plants its foot
+    (a ``StageSet.arrivals`` touchdown, the env's ``_touchdown_reach``), by how far ahead of the root
+    the foot lands: 0 at ``touchdown_reach_low`` or less, this weight at the pose's own reach or
+    more, linear between (2026-11-30, a take-off state reward like ``wall_plant_speed``). Up the
+    vertical ramp's curve the poses plant 0.22-0.38 m ahead of the hips, a strut that turns the run
+    upward; vertical_ramp_0.0.2 landed its own steps there 0.12 m ahead, leaning 18 deg forward, and
+    ran on into the face. ``stage_pose`` scores the pose wherever the root passes it, not as the
+    foot lands, and paid more from the step that failed (45) than from the top step that passed (36)."""
+    touchdown_reach_low: float = 0.1
+    """Metres ahead of the root under which a touchdown's foot earns no ``touchdown_reach``."""
     heading: float = 0.3
     """Alignment of the base forward axis with the direction to the waypoint."""
     alive: float = 0.5
@@ -90,6 +111,27 @@ class RewardCfg:
     it gets, to 0.25 m, paid per metre of new best and charged at the wall while it does not rise
     (the user, 2026-11-05). From a knee on the top climb_0.0.12 climbed 93-100% of the time, and
     from a run-up or takeoff never: the hips ratchet paid the hop, nothing paid the knee drive."""
+    ledge_foot: bool = False
+    """Give ``ledge_best`` a ratchet for the higher foot's height (the env's ``_foot_up``) while
+    both hands grip the active ledge, from where it was when the grip began up to the top, paid
+    per metre of new best; nothing is charged for it, and a new best restarts the height stall's
+    clock as the knee's does. The vertical ramp (2026-12-02, the user, for climbing as a person
+    does, walking the feet up the face or hooking a heel on the top, not pressing out on the arms
+    alone): vertical_ramp_0.0.4-0.0.5's stuck hangs had the hips at the lip and the feet ~1 m under
+    it, the arms at 53-77% of their torque (up to half their joints at the limit) and the hips and
+    knees at 13-19%; ``ledge_wall_push`` and ``ledge_push_power`` pay only for a foot already on the
+    face as the body rises, and nothing paid bringing one up there."""
+    grip_arm_effort: float = 0.0
+    """Cost per step, while a hand grips a ledge (the env's ``_grip_arm_use``), of the arms' effort:
+    the mean over the shoulder and elbow motors of their torque's squared share of its limit, so
+    a joint at its limit costs 1 and one at half 0.25. Charged while mantling too: the grip cannot
+    be let go of, so it cannot be dodged by dropping off the ledge (climb_0.0.3 toppled off on
+    purpose when standing at the wall cost 1-2 a step). The vertical ramp (2026-12-02, the user,
+    for a climb led by the legs): vertical_ramp_0.0.6's ``ledge_foot`` left the lift as it was in
+    0.0.5, the arms at 74-79% of their torque, the hips and knees at 26-29%, the higher foot
+    1.14 m under the top as the hips reached it. Replaying 0.0.6 at 1.0, a climb-out from the pad
+    (~75 gripping steps at ~0.53) costs 37-74 of an episode's ~1150 (``ledge_best`` ~590), a stall
+    from the transition ~105; nothing is paid for leg effort."""
     stage_pose: float = 0.0
     """Pay per stage pose (``climb_starts.CLIMB_STAGES``) a new best ``pose score`` gains (the
     env's ``_pose_step``), at the wall while the active waypoint is a ledge's top: the stages
@@ -99,6 +141,88 @@ class RewardCfg:
     first time. Kept under ``ledge_best`` (about 10 per stage against ~150 for a whole climb), so
     getting higher and over the edge always pays more than looking like the next pose, and a
     better route than the poses' is not charged."""
+    stage_pose_skip: float = 0.0
+    """Let ``stage_pose`` pick up from the robot's own route (the env's ``_pose_step``): when a pose
+    further on than the next is nearer than the next one, within this many times its reach
+    (``POSE_REACH_SHARE``), its score goes on from the pose before it, the poses skipped counted
+    passed. 0: in order only. The vertical ramp (2026-12-02, the user): its robot reaches the lip
+    with the hips already at the top, past the cat leap's reach, hang and pull, so the score stayed
+    on the launch, closing on the reach behind it, and nothing paid pressing up or a knee onto the
+    top (the nearest, the press and the transition, at 2.2-3.2 times their reach)."""
+    stage_pose_max_leap: int | None = None
+    """How many of the path's poses ``stage_pose`` may count reached in one step beyond the next:
+    None, any within reach (a climb's poses lie apart in space, and a later one within reach means
+    the body is there); 1, the next or the one after. The recovery roll (2026-12-05): its last pose
+    is standing at the landing's end, and recovery_roll_0.0.2 ran upright through it, stiff, and
+    was paid the whole line's 300 without rolling; its line is a strict sequence."""
+    run_arm_pose: float = 0.0
+    """Pay per step, running, for the arms' closeness to the stride's at this moment of the gait
+    (the env's ``_stride_scores``): ``exp(-(rms / run_pose_sigma)^2)`` of the shoulders' and elbows'
+    root-mean-square distance (rad) from the stride's poses (``climb_starts.STRIDE_POSES``: initial
+    contact, mid stance, toe-off, the float, then the other foot's) interpolated at the gait's
+    phase, read from the feet: how far through its stance (contact to lift-off) or float (lift-off to
+    the next contact) the robot is, against the last stance's and float's durations, so the poses
+    keep the robot's own step rate. Nothing with both feet down (no stride: a walk, a stand), under
+    ``run_pose_min_speed``, or out of a healthy pose. Each arm swings against its own thigh, bent at
+    the elbow (the user, 2026-12-02: a better running gait, the arms above all); procedural_0.0.28's
+    swung 13-20 cm, and at 5-6 m/s no longer with the legs (correlation 0.06-0.08)."""
+    run_leg_pose: float = 0.0
+    """``run_arm_pose`` for the hips' pitch, the knees and the torso's lean: the stride's long
+    push-off behind (the thigh 22 deg behind the body at toe-off), the high knee and tucked heel of
+    the swing (folded to 135 deg), landing just ahead of the hips, the torso 8 deg forward. procedural_0.0.28's thighs
+    stayed between 66 and 20-34 deg ahead of its torso, which leaned back 4-7 deg."""
+    run_pose_lean_weight: float = 1.0
+    """The torso lean's weight in ``run_leg_pose``'s mean square, against 1 for each hip and knee.
+    At 1 the lean was a fifth of the score, and run_0.0.1 ran leaning 2-12 deg back (19 deg from
+    the stride's) at 5 m/s while its legs scored much the same."""
+    run_pose_sigma: float = 0.35
+    """Radians of ``run_arm_pose``'s and ``run_leg_pose``'s distance where they pay 1/e. run_0.0.1's
+    arms and legs ran ~0.6 rad from the stride's: at 0.35 they scored ~0.1, out in the kernel's
+    tail where coming 10 deg closer paid next to nothing."""
+    run_pose_min_speed: float = 2.0
+    """m/s of command from which ``run_arm_pose`` and ``run_leg_pose`` pay: a run's."""
+    run_pose_min_speed_share: float = 0.0
+    """Share of the commanded speed the robot must run toward the waypoint for ``run_arm_pose`` and
+    ``run_leg_pose`` to pay: the poses are scored all the same (``gait/*``), but a policy cannot buy
+    them by slowing down to pose. 0: any speed."""
+    run_drive_lean: float = 0.0
+    """Degrees of forward lean ``run_leg_pose`` pays for instead while the robot runs slower than
+    ``run_pose_min_speed_share`` of the command: the acceleration's drive, easing to the stride's
+    own lean as the robot comes up to that share (``ParkourEnv._drive_lean_score``). To speed up at
+    a the ground's push leans atan(a / g) forward (20 deg at the run's 3.5 m/s^2). 0: nothing paid
+    there, as before: run_0.0.4 (2026-12-03) stood upright (~0 deg) through its first 1.5 s, rocked
+    back before its first step, and stalled ~0.5 s at 2.2 m/s while the command rose to 3.3."""
+    run_drive_lean_sigma: float = 0.2
+    """Radians of lean error where ``run_drive_lean``'s score is 1/e (11 deg)."""
+    gait_per_metre_cap: float = 0.0
+    """Pay ``run_arm_pose``, ``run_leg_pose`` and ``feet_step_ahead`` per metre, not per second: each
+    step's times the speed run toward the waypoint over the commanded speed, at most this. 0: per
+    second, as before. A run ends at its goal, a set distance away, and progress pays by distance,
+    so a per-second reward is earned for longer by running slower: run_0.0.3's gait rewards paid
+    ~2.3 a step (run_0.0.1's ~0.4), and finishing a 30 m run at 5 instead of 4.5 m/s gained only
+    ~+125 against the shortfall's pull; it ran 3.70 m/s at a 5 m/s command, 4.78 at 8 (2026-12-03).
+    Per metre a run's gait pays the same at any speed up to the cap (1.25: past it, an overshoot
+    earns less a metre)."""
+    get_up_time: float = 0.0
+    """Per step while the robot has yet to get up on a fall pad (``GetUpActor.down``): what lying
+    there costs, kept under ``mantle_climb_only`` as getting up's own progress is. The catastrophic
+    fall's get-up (2026-12-02): its height and pose scores are two-sided, so they pay the same for a
+    slow get-up as a quick one."""
+    roll_turn: float = 0.0
+    """Per step down after a roll and short of the seat (``RollActor.turn_paid``): this times the trunk's forward turning rate
+    about the course's lateral axis, rad/s, capped at ``roll_turn_cap`` (the user, 2026-12-08: pay
+    carrying the roll through onto the seat over stopping on the back). recovery_roll_0.0.7, with
+    the back pose reached, turned onto its stomach and stood up with the get-up it knew: a sit-up
+    from flat on the back is beyond this body (a PD push toward the sit pose tops out ~55 deg), and
+    only the roll's own momentum brings the trunk up. Turning back the way it came pays nothing, nor
+    any turn past the seat (``RollActor.PAID_TURN``, 2026-12-10)."""
+    roll_turn_cap: float = 4.0
+    """rad/s of forward turn ``roll_turn`` pays up to (a roll's ~1 turn in 1.5 s)."""
+    roll_tuck: float = 0.0
+    """Per metre the feet come in toward the hips after a roll past their closest yet
+    (``RollActor.tuck_gain``: down, a foot on the floor, from the seat's 0.65 m in to the tuck's
+    0.18): ~47 for the whole tuck. The user, 2026-12-12: the feet in to the butt, so the centre of
+    mass comes over them; recovery_roll_0.0.14 sat with its legs out and never got up from there."""
     stage_pose_two_sided: bool = False
     """Pay ``stage_pose`` for every change in the pose score, rises and falls alike (a potential,
     as ``vertical_progress`` is for height), and repay at an ending its falls from the best not
@@ -177,6 +301,13 @@ class RewardCfg:
     steps: ``stage_pose`` scores closing on the next stage's fixed pose, never the stomp's timing."""
     motion_tracking_sigma: float = 0.3
     """Radians of ``motion_tracking``'s joint distance where it pays 1/e of its weight."""
+    motion_tracking_root: float = 0.0
+    """Pay per step for the trunk's orientation following a recorded move's after a start along it
+    (the env's ``_motion_root_tracking``): ``exp(-(angle / motion_tracking_root_sigma)^2)`` of the
+    rotation between them, as ``motion_tracking`` pays the joints. The recovery roll's reference
+    clip (``StageSet.clip``, 2026-12-09): the head going over the top is the trunk's turn."""
+    motion_tracking_root_sigma: float = 0.5
+    """Radians of ``motion_tracking_root``'s rotation where it pays 1/e of its weight."""
     head_contact: float = 0.0
     """Penalty per step that the head (``RobotSpec.head_geoms``) touches terrain. APEX charges head
     contact force from 0 N; with ``feet_stumble`` off at a ledge nothing else would."""
@@ -257,6 +388,28 @@ class RewardCfg:
     """Seconds of the commanded speed the step-ahead saturation also allows: the margin is the
     larger of ``feet_step_ahead_margin`` and this times the command, so a sprint's longer steps
     keep paying (0.15 s: 0.3 m at 2 m/s, 0.75 m at 5 m/s, where steps are ~1 m)."""
+    feet_step_ahead_period: float = 0.0
+    """Seconds: pay ``feet_step_ahead`` for the time a step took, not per step: each touchdown's
+    score times its time since the other foot's, at most this, over this. 0: per step, as before.
+    Paid per step and saturating at the margin, the reward rose with the step rate up to the rate
+    whose steps just reach the margin and never fell above it, so a fast shuffle earned as much as a
+    stride: procedural_0.0.28 ran flat runs at 490-530 steps a minute (8-9 Hz), 0.3-0.5 m a step,
+    3.85 m/s at a 5 m/s command (2026-12-02). Paid by time, at most ``feet_step_ahead`` / period a
+    second, earned in full only at a step rate of 1 / period or slower with steps reaching the margin:
+    with ``feet_step_ahead_margin_time`` equal to the period, a step rate of 1 / period at the
+    commanded speed, and a faster one earns less in proportion (the Run task: 0.25 s, 4 Hz)."""
+    feet_step_ahead_own_speed: bool = False
+    """``feet_step_ahead_margin_time`` times the robot's own speed toward the waypoint instead of the
+    command's. A step is then ~speed x its time, so with the margin's time equal to the period the
+    score is ~min(step time / period, 1)^2 at any speed: a step-rate target, full pay at 1 / period
+    a second and less either side, quick short steps paid in full while accelerating and longer
+    ones as the speed comes. Against the command, run_0.0.4 (2026-12-03) was paid for steps 0.25 s
+    long and 0.25 s of the command (1.25 m at 5 m/s) from the first: it accelerated in slow 0.22-0.30
+    s steps, and drifted from 350 to 285 steps a minute and 0.88 to 1.0 m a step, slower and falling
+    4/6 at 8 m/s; its fastest runs (5.03 m/s) took ~350."""
+    feet_step_ahead_start_period: float = 0.0
+    """``feet_step_ahead_period`` for the steps of a start pose's drive (``EventCfg.start_pose_drive``),
+    when ``feet_step_ahead_period`` is 0: a sprinter's first steps are long and drive, not a patter."""
     feet_step_symmetry: float = 0.0
     """Penalty per metre of difference between consecutive left and right step lengths (along
     the direction to the waypoint), paid at each alternating touchdown. A gallop or limp, where
@@ -294,11 +447,13 @@ class RewardCfg:
 
 MANTLE_TERMS = frozenset({
     "progress", "vertical_progress", "ledge_best", "stage_pose", "ledge_ratchet", "ledge_milestone",
-    "ledge_grip_spread", "ledge_reach", "ledge_arms", "ledge_legs", "ledge_wall_push", "ledge_push_power", "ledge_knee_reach", "waypoint_bonus", "goal_bonus", "fall_penalty",
-    "body_impact", "foot_wall_impact", "head_contact", "joint_limit",
+    "ledge_grip_spread", "ledge_reach", "ledge_arms", "ledge_legs", "ledge_wall_push", "ledge_push_power", "ledge_knee_reach", "waypoint_bonus", "wall_plant_speed", "goal_bonus", "fall_penalty",
+    "body_impact", "foot_wall_impact", "head_contact", "joint_limit", "get_up_time", "grip_arm_effort", "roll_turn",
+    "roll_tuck", "motion_tracking", "motion_tracking_root",
 })
-"""What still counts while mantling under ``mantle_climb_only``: the climb's progress and the
-costs of falling, hitting and straining a joint."""
+"""What still counts while mantling under ``mantle_climb_only``: the climb's progress, following a
+recorded move (the roll's reference clip is tracked while it rolls, 2026-12-09) and the costs of
+falling, hitting and straining a joint."""
 
 
 def terms(
@@ -345,6 +500,7 @@ def terms(
     arm_reach: float = 0.0,
     leg_reach: float = 0.0,
     tracking: float = 0.0,
+    root_tracking: float = 0.0,
     head_touch: bool = False,
     impact_excess: float = 0.0,
     foot_wall_excess: float = 0.0,
@@ -352,8 +508,18 @@ def terms(
     push_work: float = 0.0,
     knee_reach: float = 0.0,
     step_touch: float = 0.0,
+    plant_speed: float = 0.0,
+    touchdown_reach: float = 0.0,
+    down: bool = False,
+    roll_turn_rate: float = 0.0,
+    tuck_gain: float = 0.0,
+    stride_arms: float = 0.0,
+    stride_legs: float = 0.0,
+    grip_arm_use: float = 0.0,
 ) -> dict[str, float]:
     progress_limit = cfg.clip_progress if target_speed is None else min(cfg.clip_progress, target_speed)
+    per_metre = (float(np.clip(speed_toward / target_speed, 0.0, cfg.gait_per_metre_cap))
+                 if cfg.gait_per_metre_cap and target_speed is not None and target_speed > 0.1 else 1.0)
     progress_rate = float(np.clip(progress / dt, -progress_limit, progress_limit))
     gate = 1.0 if (supported or not cfg.gate_on_support) else 0.0
     moving = target_speed is None or target_speed > 0.1
@@ -365,7 +531,7 @@ def terms(
         ) if target_speed is not None and not speed_held else 0.0,
         "feet_air_time": cfg.feet_air_time * min(feet_air_time, cfg.feet_air_time_threshold)
         if moving else 0.0,
-        "feet_step_ahead": cfg.feet_step_ahead * feet_step_ahead if moving else 0.0,
+        "feet_step_ahead": cfg.feet_step_ahead * feet_step_ahead * per_metre if moving else 0.0,
         "feet_step_symmetry": cfg.feet_step_symmetry * feet_step_asymmetry if moving else 0.0,
         "feet_slide": cfg.feet_slide * feet_slide_speed,
         "feet_stumble": cfg.feet_stumble * float(stumbling),
@@ -374,6 +540,13 @@ def terms(
         "ceiling_clearance": cfg.ceiling_clearance * ceiling_overlap,
         "ceiling_contact": cfg.ceiling_contact * float(ceiling_touch),
         "waypoint_bonus": cfg.waypoint_bonus * waypoints_reached,
+        "wall_plant_speed": cfg.wall_plant_speed * plant_speed,
+        "touchdown_reach": cfg.touchdown_reach * touchdown_reach,
+        "get_up_time": cfg.get_up_time * float(down),
+        "roll_turn": cfg.roll_turn * float(np.clip(roll_turn_rate, 0.0, cfg.roll_turn_cap)),
+        "roll_tuck": cfg.roll_tuck * tuck_gain,
+        "run_arm_pose": cfg.run_arm_pose * stride_arms * per_metre,
+        "run_leg_pose": cfg.run_leg_pose * stride_legs * per_metre,
         "goal_bonus": cfg.goal_bonus * float(reached_goal),
         "heading": cfg.heading * heading_alignment,
         "alive": cfg.alive,
@@ -392,6 +565,7 @@ def terms(
         "ledge_arms": cfg.ledge_arms * arm_reach,
         "ledge_legs": cfg.ledge_legs * leg_reach,
         "motion_tracking": cfg.motion_tracking * tracking,
+        "motion_tracking_root": cfg.motion_tracking_root * root_tracking,
         "head_contact": cfg.head_contact * float(head_touch),
         "body_impact": cfg.body_impact * impact_excess,
         "foot_wall_impact": cfg.foot_wall_impact * foot_wall_excess,
@@ -404,6 +578,7 @@ def terms(
         "action_rate": cfg.action_rate * float(np.sum(np.square(action - prev_action))),
         "ctrl_cost": cfg.ctrl_cost * float(np.sum(np.square(action))),
         "energy": cfg.energy * torque_power,
+        "grip_arm_effort": cfg.grip_arm_effort * grip_arm_use,
         "joint_limit": cfg.joint_limit * joint_limit_violation,
         "fall_penalty": cfg.fall_penalty * float(fell),
     }

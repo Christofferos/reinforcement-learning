@@ -68,6 +68,7 @@ class NoiseScaledSamples(NamedTuple):
     teacher_weights: th.Tensor
     retain_actions: th.Tensor
     retain_weights: th.Tensor
+    driven: th.Tensor
 
 
 class NoiseScaledRolloutBuffer(RolloutBuffer):
@@ -75,7 +76,7 @@ class NoiseScaledRolloutBuffer(RolloutBuffer):
     for distillation (``SymmetricPPO.teacher``), the teacher's action means at each step with the
     weight of its label there (0 off its modules), and the retention teacher's means."""
 
-    EXTRAS = ("noise_scales", "teacher_actions", "teacher_weights", "retain_actions", "retain_weights")
+    EXTRAS = ("noise_scales", "teacher_actions", "teacher_weights", "retain_actions", "retain_weights", "driven")
 
     def reset(self) -> None:
         self.noise_scales = np.ones((self.buffer_size, self.n_envs), dtype=np.float32)
@@ -83,12 +84,13 @@ class NoiseScaledRolloutBuffer(RolloutBuffer):
         self.teacher_weights = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
         self.retain_actions = np.zeros((self.buffer_size, self.n_envs, self.action_dim), dtype=np.float32)
         self.retain_weights = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
+        self.driven = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)  # the teacher's action taken
         super().reset()
 
     def add(self, *args, noise_scale: np.ndarray | None = None, teacher_action: np.ndarray | None = None,
             teacher_weight: np.ndarray | None = None, retain_action: np.ndarray | None = None,
-            retain_weight: np.ndarray | None = None, **kwargs) -> None:
-        for name, value in zip(self.EXTRAS, (noise_scale, teacher_action, teacher_weight, retain_action, retain_weight)):
+            retain_weight: np.ndarray | None = None, driven: np.ndarray | None = None, **kwargs) -> None:
+        for name, value in zip(self.EXTRAS, (noise_scale, teacher_action, teacher_weight, retain_action, retain_weight, driven)):
             if value is not None:
                 getattr(self, name)[self.pos] = value
         super().add(*args, **kwargs)
@@ -105,7 +107,8 @@ class NoiseScaledRolloutBuffer(RolloutBuffer):
                                   self.to_torch(self.teacher_actions[batch_inds]),
                                   self.to_torch(self.teacher_weights[batch_inds].flatten()),
                                   self.to_torch(self.retain_actions[batch_inds]),
-                                  self.to_torch(self.retain_weights[batch_inds].flatten()))
+                                  self.to_torch(self.retain_weights[batch_inds].flatten()),
+                                  self.to_torch(self.driven[batch_inds].flatten()))
 
 
 class SymmetricPPO(PPO):
@@ -114,7 +117,11 @@ class SymmetricPPO(PPO):
     def __init__(self, *args, symmetry: str = "none", symmetry_coef: float = 1.0,
                  mirror: tuple[Mirror, Mirror] | None = None, max_std: float | None = None,
                  bounds_coef: float = 0.0, teacher=None, distill_coef: float = 0.0,
-                 retain_teacher=None, retain_coef: float = 0.0, motion_coef: float = 0.0, **kwargs):
+                 retain_teacher=None, retain_coef: float = 0.0, motion_coef: float = 0.0,
+                 kl_taught: bool = False, distill_epochs: int = 1, teacher_drive: float = 0.0,
+                 teacher_drive_steps: int = 20_000_000, teacher_handover: float = 0.01,
+                 teacher_drive_hold: int = 0, teacher_drive_held: float = 0.0,
+                 teacher_drive_points: dict[str, tuple[str, ...]] | None = None, **kwargs):
         if max_std is not None and not max_std > 0:
             raise ValueError("max_std must be positive")
         if not bounds_coef >= 0:
@@ -137,6 +144,52 @@ class SymmetricPPO(PPO):
         each labelled step's as a teacher's ``weight``; 0 leaves them out. The wall run's last
         stride (2026-11-25): wall_run_0.0.16, paid for tracking the push's joints, still never made
         it, and given its actions to the lift-off finished the run 4-8/8."""
+        if distill_epochs < 0:
+            raise ValueError("distill_epochs must be non-negative")
+        if not 0.0 <= teacher_drive <= 1.0 or teacher_drive_steps < 1 or not 0.0 <= teacher_handover <= 1.0 or teacher_drive_hold < 0:
+            raise ValueError("teacher_drive and teacher_handover are shares in [0, 1], teacher_drive_steps positive, "
+                             "teacher_drive_hold non-negative")
+        self.teacher_drive = teacher_drive
+        """The share of attempts at a taught module (a step the teacher labels, entered afresh) that the
+        teacher drives, at the run's start (DAgger's mixing, Ross et al. 2011; the user, 2026-12-07):
+        its action is taken in place of the policy's until it hands over, so the policy reaches, with
+        labels, the states it cannot yet reach itself. procedural_0.0.31 never put a foot on the double
+        wall run's first wall, whose labels then came only from stage starts there that fail at once.
+        Falls linearly to 0 over ``teacher_drive_steps`` of this run; the driven steps are left out of
+        PPO's own loss and KL (off-policy: not the policy's actions) and kept as labels."""
+        self.teacher_drive_steps = teacher_drive_steps
+        self.teacher_drive_hold = teacher_drive_hold
+        """Environment steps of this run the share is held at ``teacher_drive`` before it starts to
+        fall (procedural_0.0.33, the user, 2026-12-08: 0.0.32's 20M-step decay from 0.5 put the
+        teacher on the double wall run's first wall but the student never planted there itself)."""
+        self.teacher_handover = teacher_handover
+        """Each driven step's chance the teacher hands back control there (0.01: ~100 steps, ~2 s at
+        Procedural's 50 Hz, on average), so the policy carries on from states along the teacher's way."""
+        if not 0.0 <= teacher_drive_held <= 1.0:
+            raise ValueError("teacher_drive_held is a share in [0, 1]")
+        self.teacher_drive_held = teacher_drive_held
+        """The share of attempts at a module in ``teacher_drive_points`` the teacher drives, the whole run
+        (in place of ``teacher_drive`` there; the user, 2026-12-17), handing back within
+        ``DRIVE_HANDBACK_STEPS`` of passing its hand-back point, not at ``teacher_handover``: the policy
+        finishes the move from the teacher's own states. Each module's point starts at its last and
+        moves a point earlier once ``DRIVE_PROMOTE`` of a window of ``DRIVE_WINDOW`` hand-backs there
+        pass the module, back later under ``DRIVE_DEMOTE``; before its first the policy runs the
+        module alone (no drive). procedural_0.0.38's drive, fading out over 20M steps and handing
+        back ~2 s after the ledge's wall came in view, left it climbing none of 40 noise-free ledges."""
+        self.teacher_drive_points = dict(teacher_drive_points or {})
+        """Per module, its hand-back points, first to last (``env.DRIVE_POINTS``), as
+        ``info["drive_points"]`` reports them passed."""
+        self.distill_epochs = distill_epochs
+        """Passes over each rollout on the distillation losses alone, after PPO's update
+        (``_distill_phase``); 0 leaves the labels to PPO's own steps. 1 by default, so every run with
+        teachers gets it (train.py ``--distill-epochs``; Procedural 2, ``TASK_DEFAULTS``)."""
+        self.kl_taught = kl_taught
+        """Whether the steps a teacher or a recorded move labels count toward the KL early stop
+        (``target_kl``). Until 2026-12-07 they did: the distill loss moves exactly those steps' means,
+        under their scaled-down noise (``skill_action_noise`` 0.5-0.6, 3-4x the KL per unit of mean
+        moved), so procedural_0.0.29/0.0.30 stopped every update after ~11 of its 320 gradient steps
+        and ~80% of each rollout's labels were never trained on. Without them the stop guards PPO's
+        own steps, as it does in a run without teachers."""
         self.symmetry = symmetry
         self.symmetry_coef = symmetry_coef
         self.mirror = mirror
@@ -158,13 +211,15 @@ class SymmetricPPO(PPO):
         self._noise_scales = np.array([float(info.get("action_noise_scale", 1.0)) for info in infos], dtype=np.float32)
         self._module_skills = [info.get("teacher_skill", "") for info in infos]  # distill
         self._motion_actions = [info.get("motion_action") for info in infos]
+        self._drive_points_now = [info.get("drive_points", ()) for info in infos]
         return result
 
     def _excluded_save_params(self) -> list[str]:
         # Checkpoints stay loadable by plain PPO.load; the maps and teachers come with each run.
         return super()._excluded_save_params() + [
             "mirror", "rollout_buffer_class", "_noise_scales", "teacher", "retain_teacher", "_module_skills",
-            "_motion_actions"]
+            "_motion_actions", "_driving", "_drive_skill", "_drive_from", "_drive_rng", "_driven_share", "_plants",
+            "_drive_points_now", "_handback", "_handback_in", "_handback_used", "_handback_pending", "_handback_results"]
 
     @staticmethod
     def _next_infos(env, dones, infos) -> list[dict]:
@@ -215,6 +270,59 @@ class SymmetricPPO(PPO):
             labels["retain_weight"] = kept.astype(np.float32)
         return labels
 
+    def _stop_kl(self, row_kl: th.Tensor, taught: th.Tensor | None) -> float:
+        """The KL the early stop compares with ``target_kl``: the minibatch's mean, or with
+        ``kl_taught`` off the mean over the steps no teacher labels (all of them if every step is
+        labelled, so a fully taught minibatch still has a stop)."""
+        if not len(row_kl):
+            return 0.0  # every step driven by the teacher (SymmetricPPO.teacher_drive): none of the policy's
+        if taught is None or getattr(self, "kl_taught", True) or not bool(taught.any()) or bool(taught.all()):
+            return float(row_kl.mean())
+        return float(row_kl[~taught].mean())
+
+    def _label_loss(self, rollout_data, mean: th.Tensor, teaching: bool, retaining: bool,
+                    distill_losses: list, retain_losses: list) -> th.Tensor | float:
+        """The distillation losses on a minibatch: the means toward the teachers' labels (and a
+        recorded move's) at ``distill_coef``, and toward the retention teacher's at ``retain_coef``,
+        each step by its weight; each part's value appended to its list. 0 without labels."""
+        loss = 0.0
+        weights = rollout_data.teacher_weights
+        if teaching and bool(weights.any()):
+            distill_loss = self._weighted_mse(mean, rollout_data.teacher_actions, weights)
+            # A recorded move's rows carry motion_coef themselves (no teacher: 1).
+            loss = loss + (self.distill_coef if getattr(self, "teacher", None) is not None else 1.0) * distill_loss
+            distill_losses.append(distill_loss.item())
+        kept = rollout_data.retain_weights
+        if retaining and bool((kept > 0).any()):
+            retain_loss = self._weighted_mse(mean, rollout_data.retain_actions, kept)
+            loss = loss + self.retain_coef * retain_loss
+            retain_losses.append(retain_loss.item())
+        return loss
+
+    def _distill_phase(self, teaching: bool, retaining: bool) -> tuple[int, list, list]:
+        """``distill_epochs`` passes over the rollout after PPO's update, on the distillation losses
+        alone (``_label_loss``): no PPO loss, so no KL stop. The PPO update reaches only ~11 of its
+        320 gradient steps before the stop, too few for the labels (procedural_0.0.30: one update
+        moved the vertical ramp's error 0.0771 -> 0.0768; 64 steps of these 0.0771 -> 0.0654, 320
+        0.0549, while the retention teacher's fell 0.0091 -> 0.0059). The teachers' and the retention
+        teacher's rows together: the teachers' alone pulled every other module with them (retention
+        error 0.0091 -> 0.0216 in 320 steps). Phasic Policy Gradient's auxiliary phase (Cobbe et al.
+        2021) the same way. Gradient steps taken, and each part's losses."""
+        distill_losses, retain_losses, steps = [], [], 0
+        for _ in range(getattr(self, "distill_epochs", 0)):
+            for rollout_data in self.rollout_buffer.get(self.batch_size):
+                labelled = (rollout_data.teacher_weights > 0) | (rollout_data.retain_weights > 0)
+                if not bool(labelled.any()):
+                    continue
+                mean = self.policy.get_distribution(rollout_data.observations).mode()
+                loss = self._label_loss(rollout_data, mean, teaching, retaining, distill_losses, retain_losses)
+                self.policy.optimizer.zero_grad()
+                loss.backward()
+                th.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+                self.policy.optimizer.step()
+                steps += 1
+        return steps, distill_losses, retain_losses
+
     @staticmethod
     def _weighted_mse(mean: th.Tensor, target: th.Tensor, weights: th.Tensor) -> th.Tensor:
         """The mean over the labelled rows (weight > 0) of each row's weight times the mean squared
@@ -236,6 +344,131 @@ class SymmetricPPO(PPO):
         values = self.policy.predict_values(obs)
         return values, distribution.log_prob(actions).sum(dim=1), distribution.entropy().sum(dim=1)
 
+    def drive_share(self) -> float:
+        """``teacher_drive`` now: falling linearly from its value at this run's first rollout to 0
+        over ``teacher_drive_steps`` environment steps."""
+        if not getattr(self, "teacher_drive", 0.0):
+            return 0.0
+        start = getattr(self, "_drive_from", None)
+        done = 0 if start is None else self.num_timesteps - start
+        done = max(0, done - getattr(self, "teacher_drive_hold", 0))  # held at the full share first
+        return self.teacher_drive * max(0.0, 1.0 - done / self.teacher_drive_steps)
+
+    DRIVE_HANDBACK_STEPS = 33
+    """At most this many steps (0.5 s at Procedural's 0.015 s step) after its hand-back point a held
+    drive hands back, at random."""
+    DRIVE_WINDOW = 20
+    DRIVE_PROMOTE = 0.6
+    DRIVE_DEMOTE = 0.2
+
+    def _handbacks(self) -> dict[str, int]:
+        """Each held module's hand-back point, an index into its ``teacher_drive_points`` (-1: none,
+        the policy alone), its last to start with."""
+        if getattr(self, "_handback", None) is None:
+            self._handback = {skill: len(points) - 1 for skill, points in getattr(self, "teacher_drive_points", {}).items()}
+            self._handback_results = {skill: [] for skill in self._handback}
+        return self._handback
+
+    def drive_handback_points(self) -> dict[str, str]:
+        """Each held module's hand-back point by name ("none": the policy runs it alone), for the
+        checkpoint's state (train.py ``save_state``)."""
+        points = getattr(self, "teacher_drive_points", {})
+        return {skill: points[skill][index] if index >= 0 else "none" for skill, index in self._handbacks().items()}
+
+    def set_drive_handback_points(self, saved: dict[str, str]) -> dict[str, str]:
+        """Restore ``drive_handback_points`` as saved (a module or point no longer held is skipped); returns those set."""
+        handbacks, points, done = self._handbacks(), getattr(self, "teacher_drive_points", {}), {}
+        for skill, name in saved.items():
+            if skill in handbacks and (name == "none" or name in points[skill]):
+                handbacks[skill] = -1 if name == "none" else points[skill].index(name)
+                done[skill] = name
+        return done
+
+    def _record_handback(self, skill: str, index: int, passed: bool) -> None:
+        """A hand-back at point ``index`` of ``skill`` passed its module or not: move the point a step
+        earlier once a full window passes at ``DRIVE_PROMOTE``, later under ``DRIVE_DEMOTE``."""
+        handbacks = self._handbacks()
+        if handbacks.get(skill) != index:
+            return  # handed back at a point since moved: says nothing about the new one
+        results = self._handback_results[skill]
+        results.append(passed)
+        if len(results) < self.DRIVE_WINDOW:
+            return
+        rate = sum(results) / len(results)
+        last = len(self.teacher_drive_points[skill]) - 1
+        if rate >= self.DRIVE_PROMOTE:
+            handbacks[skill] = index - 1
+        elif rate < self.DRIVE_DEMOTE and index < last:
+            handbacks[skill] = index + 1
+        if handbacks[skill] != index:
+            results.clear()
+        else:
+            del results[0]
+
+    def _drive(self, labels: dict, dones_before: np.ndarray) -> np.ndarray:
+        """Which environments the teacher drives this step: on entering a step it labels afresh (a new
+        taught module, or a new episode on one) an attempt is drawn driven at ``drive_share``, or at
+        ``teacher_drive_held`` on a module with hand-back points (``teacher_drive_points``); a driven
+        attempt hands back at ``teacher_handover`` a step, or on a held module within
+        ``DRIVE_HANDBACK_STEPS`` of passing its hand-back point, and ends where the teacher stops labelling."""
+        n = len(self._module_skills)
+        if getattr(self, "_drive_from", None) is None:
+            self._drive_from = self.num_timesteps
+            self._drive_rng = np.random.default_rng(self.seed)
+            self._driving = np.zeros(n, dtype=bool)
+            self._drive_skill = [None] * n
+        if getattr(self, "_handback_in", None) is None:
+            self._handback_in = [None] * n  # steps left to a held drive's hand-back, once its point is passed
+            self._handback_used = [None] * n  # the point index the attempt hands back at
+            self._handback_pending = [None] * n  # (skill, point index) handed back, its module's outcome due
+        share = self.drive_share()
+        held, handbacks = getattr(self, "teacher_drive_held", 0.0), self._handbacks()
+        points_now = getattr(self, "_drive_points_now", None) or [()] * n
+        weights = labels.get("teacher_weight")
+        for i in range(n):
+            if dones_before[i]:
+                self._drive_skill[i] = None
+            taught = weights is not None and weights[i] > 0 and getattr(self, "teacher", None) is not None
+            if not taught:
+                self._driving[i], self._drive_skill[i] = False, None
+                continue
+            skill = self._module_skills[i]
+            if self._drive_skill[i] != skill:  # a fresh attempt at this module
+                self._drive_skill[i], self._handback_in[i] = skill, None
+                if held and skill in handbacks:
+                    self._handback_used[i] = handbacks[skill]
+                    self._driving[i] = handbacks[skill] >= 0 and self._drive_rng.random() < held
+                else:
+                    self._driving[i] = bool(share) and self._drive_rng.random() < share
+            elif self._driving[i] and held and skill in handbacks:
+                if self._handback_in[i] is None and self.teacher_drive_points[skill][self._handback_used[i]] in points_now[i]:
+                    self._handback_in[i] = int(self._drive_rng.integers(0, self.DRIVE_HANDBACK_STEPS + 1))
+                if self._handback_in[i] is not None:
+                    if self._handback_in[i] <= 0:
+                        self._driving[i] = False  # handed back for the rest of the attempt
+                        self._handback_pending[i] = (skill, self._handback_used[i])
+                    self._handback_in[i] -= 1
+            elif self._driving[i] and self._drive_rng.random() < self.teacher_handover:
+                self._driving[i] = False  # handed back for the rest of the attempt
+        return self._driving.copy()
+
+    def _handback_outcomes(self, infos, dones) -> None:
+        """Each pending hand-back's module outcome, from the attempts the step ended
+        (``info["modules_recorded"]``); an episode ending without one drops it."""
+        pending = getattr(self, "_handback_pending", None)
+        if pending is None:
+            return
+        for i, info in enumerate(infos):
+            if pending[i] is None:
+                continue
+            skill, index = pending[i]
+            outcome = next((passed for name, passed in info.get("modules_recorded", ()) if name == skill), None)
+            if outcome is not None:
+                self._record_handback(skill, index, bool(outcome))
+                pending[i] = None
+            elif dones[i]:
+                pending[i] = None
+
     def collect_rollouts(self, env, callback, rollout_buffer, n_rollout_steps: int) -> bool:
         # Follows stable_baselines3 2.6.0 OnPolicyAlgorithm.collect_rollouts; lines marked "noise"
         # are additions. gSDE (use_sde) is not supported with noise scales.
@@ -243,6 +476,7 @@ class SymmetricPPO(PPO):
         self.policy.set_training_mode(False)
 
         n_steps = 0
+        drive_steps, driven_plants, own_plants = 0, 0, 0  # drive: and the wall plants under each hand
         rollout_buffer.reset()
         if self.use_sde:
             self.policy.reset_noise(env.num_envs)
@@ -265,6 +499,11 @@ class SymmetricPPO(PPO):
                     log_probs = distribution.log_prob(actions).sum(dim=1)
                     values = self.policy.predict_values(obs_tensor)
             actions = actions.cpu().numpy()
+            driving = getattr(self, "teacher_drive", 0.0) or getattr(self, "teacher_drive_held", 0.0)
+            driven = self._drive(labels, self._last_episode_starts) if driving and labels else None
+            if driven is not None and driven.any():  # drive: the teacher's means taken in place of the policy's
+                actions[driven] = labels["teacher_action"][driven]
+                drive_steps += int(driven.sum())
 
             clipped_actions = actions
             if isinstance(self.action_space, spaces.Box):
@@ -282,7 +521,14 @@ class SymmetricPPO(PPO):
                 return False
 
             self._update_info_buffer(infos, dones)
+            self._handback_outcomes(infos, dones)  # drive: how the held drive's hand-backs did
             n_steps += 1
+            for i, info in enumerate(infos):  # drive: whose hand a wall plant came under
+                if info.get("wall_plant"):
+                    if driven is not None and driven[i]:
+                        driven_plants += 1
+                    else:
+                        own_plants += 1
 
             if isinstance(self.action_space, spaces.Discrete):
                 actions = actions.reshape(-1, 1)
@@ -306,6 +552,7 @@ class SymmetricPPO(PPO):
                 values,
                 log_probs,
                 noise_scale=scales,  # noise
+                driven=None if driven is None else driven.astype(np.float32),  # drive
                 **labels,  # distill
             )
             self._last_obs = new_obs  # type: ignore[assignment]
@@ -316,11 +563,14 @@ class SymmetricPPO(PPO):
             self._noise_scales = np.array([float(info.get("action_noise_scale", 1.0)) for info in next_infos], dtype=np.float32)
             self._module_skills = [info.get("teacher_skill", "") for info in next_infos]
             self._motion_actions = [info.get("motion_action") for info in next_infos]
+            self._drive_points_now = [info.get("drive_points", ()) for info in next_infos]
 
         with th.no_grad():
             values = self.policy.predict_values(obs_as_tensor(new_obs, self.device))  # type: ignore[arg-type]
 
         rollout_buffer.compute_returns_and_advantage(last_values=values, dones=dones)
+        self._driven_share = drive_steps / (n_steps * env.num_envs)  # drive: logged by train(), with its update
+        self._plants = (driven_plants, own_plants)
 
         callback.update_locals(locals())
 
@@ -426,8 +676,10 @@ class SymmetricPPO(PPO):
         symmetry_losses, mirrored_clip_fractions = [], []  # symmetry
         bounds_losses, beyond_shares = [], []  # bounds
         distill_losses, retain_losses = [], []  # distill
+        taught_kls, untaught_kls = [], []  # kl: on the steps a teacher labels, and on the rest
 
         continue_training = True
+        steps_taken, first_kl = 0, None  # kl: gradient steps this update, the KL before the first
         for epoch in range(self.n_epochs):
             approx_kl_divs = []
             for rollout_data in self.rollout_buffer.get(self.batch_size):
@@ -435,14 +687,16 @@ class SymmetricPPO(PPO):
                 scales = getattr(rollout_data, "noise_scales", None)  # noise
                 values, log_prob, entropy = self.evaluate_scaled_actions(rollout_data.observations, actions, scales)
                 values = values.flatten()
+                # drive: the policy's own steps; the teacher's (driven) are off-policy, labels only
+                own = (rollout_data.driven == 0) if hasattr(rollout_data, "driven") else th.ones_like(values, dtype=th.bool)
                 advantages = rollout_data.advantages
-                if self.normalize_advantage and len(advantages) > 1:
-                    advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+                if self.normalize_advantage and int(own.sum()) > 1:
+                    advantages = (advantages - advantages[own].mean()) / (advantages[own].std() + 1e-8)
 
                 def surrogate_loss(ratio: th.Tensor) -> th.Tensor:
                     policy_loss_1 = advantages * ratio
                     policy_loss_2 = advantages * th.clamp(ratio, 1 - clip_range, 1 + clip_range)
-                    return -th.min(policy_loss_1, policy_loss_2).mean()
+                    return -(th.min(policy_loss_1, policy_loss_2) * own).sum() / own.sum().clamp(min=1)
 
                 def critic_loss(values: th.Tensor) -> th.Tensor:
                     if self.clip_range_vf is None:
@@ -455,7 +709,7 @@ class SymmetricPPO(PPO):
 
                 ratio = th.exp(log_prob - rollout_data.old_log_prob)
                 policy_loss = surrogate_loss(ratio)
-                clip_fraction = th.mean((th.abs(ratio - 1) > clip_range).float()).item()
+                clip_fraction = ((th.abs(ratio - 1) > clip_range).float() * own).sum().item() / max(int(own.sum()), 1)
                 clip_fractions.append(clip_fraction)
                 value_loss = critic_loss(values)
 
@@ -498,17 +752,7 @@ class SymmetricPPO(PPO):
                 if bounds_coef or distilling:
                     mean = self.policy.get_distribution(rollout_data.observations).mode()
                 if distilling:  # distill: the means toward the teachers' labels, each step by its weight
-                    weights = rollout_data.teacher_weights
-                    if teaching and bool(weights.any()):
-                        distill_loss = self._weighted_mse(mean, rollout_data.teacher_actions, weights)
-                        # A recorded move's rows carry motion_coef themselves (no teacher: 1).
-                        loss = loss + (self.distill_coef if getattr(self, "teacher", None) is not None else 1.0) * distill_loss
-                        distill_losses.append(distill_loss.item())
-                    kept = rollout_data.retain_weights
-                    if retaining and bool((kept > 0).any()):
-                        retain_loss = self._weighted_mse(mean, rollout_data.retain_actions, kept)
-                        loss = loss + self.retain_coef * retain_loss
-                        retain_losses.append(retain_loss.item())
+                    loss = loss + self._label_loss(rollout_data, mean, teaching, retaining, distill_losses, retain_losses)
                 if bounds_coef:  # bounds: means outside the action clip
                     low = th.as_tensor(self.action_space.low, dtype=mean.dtype, device=mean.device)
                     high = th.as_tensor(self.action_space.high, dtype=mean.dtype, device=mean.device)
@@ -522,10 +766,19 @@ class SymmetricPPO(PPO):
                 # asymmetric policy are far off-policy and would end every update at once.
                 with th.no_grad():
                     log_ratio = log_prob - rollout_data.old_log_prob
-                    approx_kl_div = th.mean((th.exp(log_ratio) - 1) - log_ratio).cpu().numpy()
+                    row_kl = ((th.exp(log_ratio) - 1) - log_ratio)[own]  # drive: the policy's own steps
+                    approx_kl_div = (th.mean(row_kl) if len(row_kl) else th.zeros(())).cpu().numpy()
                     approx_kl_divs.append(approx_kl_div)
+                    if first_kl is None:
+                        first_kl = float(approx_kl_div)
+                    taught = rollout_data.teacher_weights[own] > 0 if distilling else None
+                    stop_kl = self._stop_kl(row_kl, taught)  # kl: what the early stop goes by
+                    if taught is not None and bool(taught.any()):
+                        taught_kls.append(row_kl[taught].mean().item())
+                        if bool((~taught).any()):
+                            untaught_kls.append(row_kl[~taught].mean().item())
 
-                if self.target_kl is not None and approx_kl_div > 1.5 * self.target_kl:
+                if self.target_kl is not None and stop_kl > 1.5 * self.target_kl:
                     continue_training = False
                     if self.verbose >= 1:
                         print(f"Early stopping at step {epoch} due to reaching max kl: {approx_kl_div:.2f}")
@@ -535,6 +788,7 @@ class SymmetricPPO(PPO):
                 loss.backward()
                 th.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
                 self.policy.optimizer.step()
+                steps_taken += 1  # kl
                 if use_augment:
                     self.symmetrise_action_std()  # symmetry
                 self.cap_action_std()  # max_std
@@ -542,6 +796,14 @@ class SymmetricPPO(PPO):
             self._n_updates += 1
             if not continue_training:
                 break
+        if distilling:  # distill: the labels' own passes, after PPO's
+            phase_steps, phase_distill, phase_retain = self._distill_phase(teaching, retaining)
+            if phase_steps:
+                self.logger.record("train/distill_phase_steps", phase_steps)
+                if phase_distill:
+                    self.logger.record("train/distill_phase_loss", np.mean(phase_distill))
+                if phase_retain:
+                    self.logger.record("train/retain_phase_loss", np.mean(phase_retain))
 
         explained_var = explained_variance(self.rollout_buffer.values.flatten(), self.rollout_buffer.returns.flatten())
 
@@ -549,6 +811,27 @@ class SymmetricPPO(PPO):
         self.logger.record("train/policy_gradient_loss", np.mean(pg_losses))
         self.logger.record("train/value_loss", np.mean(value_losses))
         self.logger.record("train/approx_kl", np.mean(approx_kl_divs))
+        # kl: how much of its n_epochs x minibatches an update took before the KL stop (every
+        # WallRun update through 0.0.18 stopped in epoch 0), and the KL its first minibatch had
+        # before any step: above 0 only if the policy acting and the one trained disagree.
+        self.logger.record("train/gradient_steps", steps_taken)
+        self.logger.record("train/first_kl", first_kl if first_kl is not None else 0.0)
+        if getattr(self, "teacher_drive_held", 0.0):  # drive: each held module's hand-back point and its window's passes
+            for skill, index in self._handbacks().items():
+                self.logger.record(f"drive_handback/{skill}", index)
+                results = self._handback_results[skill]
+                if results:
+                    self.logger.record(f"drive_handback_pass/{skill}", float(np.mean(results)))
+        if getattr(self, "teacher_drive", 0.0) or getattr(self, "teacher_drive_held", 0.0):  # drive: the share now, and how much of the rollout the teacher drove
+            self.logger.record("train/teacher_drive_share", self.drive_share())
+            self.logger.record("train/teacher_driven_steps", getattr(self, "_driven_share", 0.0))
+            driven_plants, own_plants = getattr(self, "_plants", (0, 0))  # wall waypoints counted under each hand
+            self.logger.record("train/wall_plants_driven", driven_plants)
+            self.logger.record("train/wall_plants_own", own_plants)
+        if taught_kls:  # kl: the steps a teacher labels move most (the distill loss), the rest by PPO
+            self.logger.record("train/approx_kl_taught", np.mean(taught_kls))
+        if untaught_kls:
+            self.logger.record("train/approx_kl_untaught", np.mean(untaught_kls))
         self.logger.record("train/clip_fraction", np.mean(clip_fractions))
         self.logger.record("train/loss", loss.item())
         self.logger.record("train/explained_variance", explained_var)

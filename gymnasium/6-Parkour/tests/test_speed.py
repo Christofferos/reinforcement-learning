@@ -43,6 +43,92 @@ def test_each_waypoint_starts_at_the_base_speed_times_its_modules_factor():
         env.close()
 
 
+def test_procedural_and_the_roll_end_in_a_sprint_to_the_finish_and_the_profile_speeds_up_for_it():
+    assert tasks.procedural_cfg().finish_speed == tasks.recovery_roll_cfg().finish_speed == tasks.SPRINT_SPEED == 5.0
+    assert tasks.parkour_cfg().finish_speed is None  # the other specialists keep the pads' speed
+    env = course_env(skills=("climb",), finish_speed=5.0)
+    try:
+        env.reset(seed=0)
+        assert env.terrain.waypoint_modules[-1] == -1 and env._waypoint_speeds[-1] == 5.0  # exactly, unjittered
+        assert env._waypoint_speeds[:-1].max() < 5.0  # nothing else changed: climbs and the start pad stay slow
+        last = len(env._waypoint_speeds) - 2  # the last module's exit: its run-out speeds up for the finish
+        start, end = env._segment(last)
+        length = float(np.linalg.norm(end - start))
+        assert env._profiled_speed(last, length, env._entry_speeds[last]) > env._waypoint_speeds[last]
+    finally:
+        env.close()
+
+
+def test_procedural_draws_one_speed_a_module_from_3_to_6_metres_a_second():
+    """The user, 2026-12-14: no module asks 5 m/s and 2 m/s at once. Procedural draws each module's
+    speed from 3-6 m/s as the specialists do (2.5-5 on the careful modules, 2-4 on the tilt passage,
+    2026-12-15; the ledge 2-3.5, the double wall run 4.5-6, the vertical ramp 4-6 and the roll 4-5,
+    where their specialists pass, and 4-6.5 on the run and wind turbine, 2026-12-16), every waypoint of a module within 10% of it, no speed levels and no
+    exit sprint; the finish still sprints at 5."""
+    cfg = tasks.procedural_cfg()
+    assert cfg.course_speed_range == tasks.PROCEDURAL_SPEED_RANGE == (3.0, 6.0)
+    assert tasks.CAREFUL_SPEED_RANGE == (2.5, 5.0) and tasks.TILT_PASSAGE_SPEED_RANGE == (2.0, 4.0)
+    ranges = cfg.course_skill_speed_ranges
+    assert {skill: ranges[skill] for skill in tasks.CAREFUL_SKILLS} == dict.fromkeys(tasks.CAREFUL_SKILLS, (2.5, 5.0))
+    assert ranges["tilt_passage"] == (2.0, 4.0) and ranges["recovery_roll"] == tasks.ROLL_SPEED_RANGE
+    # Specialists' modules where their specialist passes (the user, 2026-12-16).
+    assert tasks.SPECIALIST_SPEED_RANGES == {"ledge": (2.0, 3.5), "wall_run_double": (4.5, 6.0),
+                                             "vertical_ramp": (4.0, 6.0), "recovery_roll": (4.0, 5.0)}
+    # ...but the ledge slower while the student learns it again (the user, 2026-12-17).
+    assert {skill: ranges[skill] for skill in tasks.SPECIALIST_SPEED_RANGES if skill != "ledge"} == {
+        skill: speeds for skill, speeds in tasks.SPECIALIST_SPEED_RANGES.items() if skill != "ledge"}
+    assert ranges["ledge"] == tasks.LEDGE_RELEARN_SPEED_RANGE == (1.8, 2.5)
+    assert tasks.FAST_SPEED_RANGE == (4.0, 6.5) and tasks.FAST_SKILLS == ("run", "wind_turbine")
+    assert {skill: ranges[skill] for skill in tasks.FAST_SKILLS} == dict.fromkeys(tasks.FAST_SKILLS, (4.0, 6.5))
+    assert "ledge" not in tasks.CAREFUL_SKILLS and set(tasks.SPECIALIST_SPEED_RANGES) <= set(cfg.terrain.params["skills"])
+    assert set(tasks.CAREFUL_SKILLS) - set(tasks.PAUSED_SKILLS) <= set(cfg.terrain.params["skills"])
+    assert not cfg.skill_speed_curriculum and cfg.course_speed_jitter == 0.1 and cfg.module_exit_speed is None
+    assert cfg.finish_speed == tasks.SPRINT_SPEED
+    env = ParkourEnv(cfg)
+    try:
+        checked = 0
+        for seed in range(20):
+            env.reset(seed=seed)
+            owners, speeds = np.asarray(env.terrain.waypoint_modules), env._waypoint_speeds
+            if owners[-1] == -1:
+                assert speeds[-1] == tasks.SPRINT_SPEED
+            for module in set(owners[owners > 0].tolist()):
+                own = speeds[owners == module]
+                low, high = ranges.get(env.terrain.modules[module], (3.0, 6.0))
+                assert np.all((own >= low) & (own <= high)), (env.terrain.modules[module], own)
+                assert own.max() / own.min() <= 1.1 / 0.9 + 1e-9, (env.terrain.modules[module], own)
+                checked += 1
+        assert checked > 20 and not env._skill_speed
+    finally:
+        env.close()
+
+
+def test_module_exits_sprint_and_are_judged_at_speed_on_their_own_stretches():
+    """``module_exit_speed`` (Procedural's from 2026-12-10 to 12-14): each module's last waypoint asks
+    5 m/s exactly, its other waypoints and the start pad what they did; the speed curriculum's target
+    and coverage skip the exits, so a 1 m/s climb is not judged against its 5 m/s run-out."""
+    assert tasks.parkour_cfg().module_exit_speed is None and tasks.recovery_roll_cfg().module_exit_speed is None
+    plain, sprint = course_env(skills=("climb", "hurdle")), course_env(skills=("climb", "hurdle"), module_exit_speed=5.0)
+    try:
+        plain.reset(seed=0)
+        sprint.reset(seed=0)
+        owners = sprint.terrain.waypoint_modules
+        exits = {i for i in range(1, len(owners) - 1) if owners[i] > 0 and owners[i - 1] == owners[i] != owners[i + 1]}
+        assert exits and sprint._exit_waypoints == exits and len(exits) == len(sprint.terrain.modules) - 1
+        for i, (before, after) in enumerate(zip(plain._waypoint_speeds, sprint._waypoint_speeds)):
+            assert after == (5.0 if i in exits else before)
+        module = int(owners[min(exits)])
+        own = max(s for i, s in enumerate(sprint._waypoint_speeds) if owners[i] == module and i not in exits)
+        sprint._module_covered[module] = [own * 10, own * 10, 10, own]  # its own stretch, at speed
+        assert sprint._at_speed(module, passed=True)  # judged against its own speed, not the exit's 5
+        sprint._target_index = min(exits)
+        sprint.step(np.zeros(sprint.action_space.shape))  # on the exit: no coverage counted
+        assert sprint._module_covered[module][2] == 10
+    finally:
+        plain.close()
+        sprint.close()
+
+
 def test_procedural_asks_runs_fast_and_obstacles_slow():
     cfg = tasks.parkour_cfg()
     factor = cfg.skill_speed_factor
@@ -176,11 +262,13 @@ def test_skills_are_drawn_about_equally_and_the_hips_and_knees_get_a_wider_range
     try:
         scale = {env.model.actuator(i).name: env._action_scale[i] for i in range(env.model.nu)}
         for side in ("left", "right"):
-            assert scale[f"{side}_hip_y"] == pytest.approx(1.3) and scale[f"{side}_knee"] == pytest.approx(1.4)
-            assert scale[f"{side}_hip_x"] == 1.0
-            for arm in ("shoulder1", "shoulder2", "elbow"):  # widened for climbing (2026-10-26)
-                assert scale[f"{side}_{arm}"] == pytest.approx(2.1)
-        assert scale["abdomen_y"] == 1.0
+            # the one full-range body (tasks.HUMAN_RANGE_ACTION_SCALE, the user, 2026-12-14)
+            assert scale[f"{side}_hip_y"] == pytest.approx(1.6) and scale[f"{side}_knee"] == pytest.approx(2.3)
+            assert scale[f"{side}_hip_x"] == 1.0 and scale[f"{side}_hip_z"] == pytest.approx(1.05)
+            assert scale[f"{side}_shoulder1"] == pytest.approx(2.8)
+            assert scale[f"{side}_shoulder2"] == pytest.approx(2.1)  # widened for climbing (2026-10-26)
+            assert scale[f"{side}_elbow"] == pytest.approx(2.42)  # 0.5 rad past the straight arm (2026-12-14)
+        assert scale["abdomen_y"] == pytest.approx(1.31)
     finally:
         env.close()
     plain = ParkourEnv(tasks.parkour_cfg().replace(joint_action_scale={}))
@@ -457,7 +545,11 @@ def test_a_fifth_of_a_skills_modules_run_slower_and_the_speed_ceiling_is_5():
 
 
 def test_step_up_speed_promotes_only_after_75_percent_pass_at_close_rewarded_speed():
+    # From step_up_0.0.7 StepUp draws CatLeap's 3-6 m/s instead (test_step_up_draws_cat_leap_speeds_per_module);
+    # its speed rules, Procedural's, still level a speed with the curriculum on.
     cfg = tasks.step_up_speed_cfg()
+    assert cfg.course_speed_range is not None and not cfg.skill_speed_curriculum
+    cfg.course_speed_range, cfg.skill_speed_curriculum = None, True
     assert cfg.terrain.skill_promote_rate == cfg.skill_speed_promote_rate == 0.75
     assert cfg.skill_speed_demote_rate == 0.5 and cfg.skill_speed_step == 0.25
     assert cfg.skill_speed_covered == cfg.skill_speed_reach == 0.9

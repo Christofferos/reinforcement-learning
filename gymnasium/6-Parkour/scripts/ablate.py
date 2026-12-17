@@ -91,11 +91,14 @@ def cmd_eval(args) -> None:
     policy = None
     normalize = None
     if args.checkpoint:
-        from stable_baselines3 import PPO
-        from play import load_obs_normalizer
+        from play import load_obs_normalizer, load_policy
 
-        policy = PPO.load(args.checkpoint)
-        normalize = load_obs_normalizer(args.checkpoint)
+        # Procedural's action scales stand for every ablation's (all parkour_cfg's): a checkpoint
+        # trained at others is rescaled and kept to its trained reach, its inputs matched.
+        scales_env = gym.make("Parkour-Procedural-v0")
+        policy = load_policy(args.checkpoint, "PPO", scales_env)
+        normalize = load_obs_normalizer(args.checkpoint, scales_env)
+        scales_env.close()
 
     names = args.ablations or list(tasks.ABLATIONS)
     rows = []
